@@ -318,6 +318,22 @@ impl TableConfig {
         Ok(self)
     }
 }
+/// Appended rows that are in the memtable but not yet known durable.
+#[must_use = "rows are not acknowledged until `durable` returns"]
+pub struct Pending {
+    watchers: Vec<lance::dataset::mem_wal::BatchDurableWatcher>,
+}
+
+impl Pending {
+    /// Wait until the WAL holds every row of the append.
+    pub async fn durable(self) -> lance::Result<()> {
+        for mut watcher in self.watchers {
+            watcher.wait_for_commit().await?;
+        }
+        Ok(())
+    }
+}
+
 /// One owned writer and its read view. The same implementation handles both durability modes.
 pub struct Table {
     config: TableConfig,
@@ -646,6 +662,15 @@ impl Table {
     /// commits the ones waiting together in one WAL write, so callers should
     /// not serialize them.
     pub async fn append(&self, batches: Vec<RecordBatch>) -> lance::Result<()> {
+        self.enqueue(batches).await?.durable().await
+    }
+    /// The in-memory half of [`Self::append`]: the rows are in the memtable,
+    /// in call order, when this returns, and [`Pending::durable`] waits for
+    /// the WAL write that carries them. A caller that must order appends
+    /// holds its own lock across only this, so the WAL still commits
+    /// concurrent appends together. Nothing is acknowledged until
+    /// [`Pending::durable`] returns.
+    pub async fn enqueue(&self, batches: Vec<RecordBatch>) -> lance::Result<Pending> {
         // Before the rows, not after: a note left for a write that then fails
         // costs a successor one refusal it did not need, and a note missing
         // for a write that succeeded costs it the rows.
@@ -678,10 +703,12 @@ impl Table {
                     .map_err(|e| lance::Error::invalid_input(e.to_string()))?,
             );
         }
+        let mut watchers = Vec::with_capacity(owned.len());
         for batch in owned {
-            self.writer.put(vec![batch]).await?;
+            let (_, watcher) = self.writer.put_no_wait(vec![batch]).await?;
+            watchers.extend(watcher);
         }
-        Ok(())
+        Ok(Pending { watchers })
     }
     /// Read one stable snapshot spanning base data, flushed generations, and the active log tail.
     pub async fn scan(&mut self, filter: Option<&str>, limit: usize) -> lance::Result<ScanResult> {

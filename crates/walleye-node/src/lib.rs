@@ -254,7 +254,7 @@ pub struct Service {
     hits: AtomicU64,
     misses: AtomicU64,
     stores: AtomicU64,
-    pub(crate) revision: tokio::sync::Mutex<String>,
+    pub(crate) revision: Revision,
     pub(crate) changed: tokio::sync::Notify,
     quiescing: AtomicBool,
     /// Writes can be made durable right now: the engine has warmed and, with
@@ -419,7 +419,7 @@ impl Service {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             stores: AtomicU64::new(0),
-            revision: tokio::sync::Mutex::new(format!("\"{}\"", uuid::Uuid::new_v4())),
+            revision: Revision::new(),
             changed: tokio::sync::Notify::new(),
             quiescing: AtomicBool::new(false),
             // Without Bitr there is no quorum to wait for: durability is the
@@ -1248,8 +1248,7 @@ async fn define(
     let def: StreamDefinition = def.into();
     let name = def.name.clone();
     let engine = writable(&s)?;
-    let mut revision = s.revision.lock().await;
-    *revision = format!("\"{}\"", uuid::Uuid::new_v4());
+    let _write = s.revision.write().await;
     if let Err(error) = engine.define(def).await {
         // A table owned elsewhere, or owned here no longer, is a routing
         // answer rather than a bad request.
@@ -1328,9 +1327,13 @@ async fn ingest(
             )
         })?;
     let input: Ingest = serde_json::from_slice(&body).map_err(failure)?;
-    let mut revision = s.revision.lock().await;
+    // A conditional write holds every other write and its own check off
+    // until it lands; an unconditional one only has to be counted.
+    let _exclusive;
+    let _write;
     if let Some(expected) = h.get("if-match") {
-        if expected.to_str().ok() != Some(revision.as_str()) {
+        _exclusive = s.revision.exclusive().await;
+        if expected.to_str().ok() != Some(s.revision.etag(s.revision.current()).as_str()) {
             return Err((
                 StatusCode::PRECONDITION_FAILED,
                 Json(serde_json::json!({"error":"stream snapshot changed"})),
@@ -1343,9 +1346,12 @@ async fn ingest(
                 Json(serde_json::json!({"error":"conditional ingestion is limited to 1024 rows"})),
             ));
         }
+        // Snapshots are invalidated before the attempt, including a
+        // partial failure.
+        _write = s.revision.begin();
+    } else {
+        _write = s.revision.write().await;
     }
-    // Invalidate snapshots before attempting ingestion, including a partial failure.
-    *revision = format!("\"{}\"", uuid::Uuid::new_v4());
     let count = match engine.ingest(&name, input.rows).await {
         Ok(count) => count,
         Err(error) => {
@@ -1355,9 +1361,11 @@ async fn ingest(
             };
         }
     };
+    drop(_write);
     s.changed.notify_one();
+    let etag = s.revision.etag(s.revision.current());
     Ok((
-        [("etag", revision.as_str())],
+        [("etag", etag.as_str())],
         Json(serde_json::json!({"stream":name,"ingested":count})),
     )
         .into_response())
@@ -1379,23 +1387,103 @@ async fn query(
     Json(input): Json<Query>,
 ) -> Result<Response, ApiError> {
     let engine = api(&s)?;
-    let revision = s.revision.lock().await;
-    let headers = [
-        ("content-type", "application/json"),
-        ("etag", revision.as_str()),
-    ];
-    match (input.sql, input.text) {
-        (Some(sql), None) => {
-            let bytes = engine.query(&sql).await.map_err(failure)?;
-            Ok((headers, bytes).into_response())
-        }
+    // The etag names the state the query read only when no write overlapped
+    // it; otherwise it names nothing, so a conditional write against it fails.
+    let before = s.revision.current();
+    let body = match (input.sql, input.text) {
+        (Some(sql), None) => engine.query(&sql).await.map_err(failure)?,
         (None, Some(text)) => {
             let answered = engine.answer(&text).await.map_err(failure)?;
-            let body = serde_json::to_vec(&answered).map_err(failure)?;
-            Ok((headers, body).into_response())
+            serde_json::to_vec(&answered).map_err(failure)?
         }
-        (Some(_), Some(_)) => Err(failure("give a statement or a question, not both")),
-        (None, None) => Err(failure("give a statement in `sql` or a question in `text`")),
+        (Some(_), Some(_)) => return Err(failure("give a statement or a question, not both")),
+        (None, None) => {
+            return Err(failure("give a statement in `sql` or a question in `text`"));
+        }
+    };
+    let read = before.filter(|&b| s.revision.current() == Some(b));
+    let etag = s.revision.etag(read);
+    Ok((
+        [
+            ("content-type", "application/json"),
+            ("etag", etag.as_str()),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+/// The node's snapshot revision, behind the etag a query returns and the
+/// `If-Match` a conditional ingest checks.
+///
+/// Writes are counted in and out rather than serialized: any number run at
+/// once, across every table, and each one moves the revision. A state is
+/// nameable only while no write is in flight, and a query names one only if
+/// the same quiet state held before and after it. A conditional ingest takes
+/// the gate alone, so nothing else writes between its check and its commit.
+pub(crate) struct Revision {
+    nonce: String,
+    started: AtomicU64,
+    finished: Arc<AtomicU64>,
+    gate: tokio::sync::RwLock<()>,
+}
+
+/// One write in flight. Counted out when dropped, failed or not.
+pub(crate) struct RevisionWrite<'a> {
+    finished: Arc<AtomicU64>,
+    _gate: Option<tokio::sync::RwLockReadGuard<'a, ()>>,
+}
+
+impl Drop for RevisionWrite<'_> {
+    fn drop(&mut self) {
+        self.finished.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl Revision {
+    fn new() -> Self {
+        Self {
+            nonce: uuid::Uuid::new_v4().to_string(),
+            started: AtomicU64::new(0),
+            finished: Arc::new(AtomicU64::new(0)),
+            gate: tokio::sync::RwLock::new(()),
+        }
+    }
+    /// The quiet state right now, or `None` while a write is in flight.
+    pub(crate) fn current(&self) -> Option<u64> {
+        // Finished first: it never passes started, so equal values mean
+        // nothing was in flight when started was read.
+        let finished = self.finished.load(Ordering::Acquire);
+        let started = self.started.load(Ordering::Acquire);
+        (started == finished).then_some(started)
+    }
+    /// The etag for `state`, or one that matches nothing.
+    pub(crate) fn etag(&self, state: Option<u64>) -> String {
+        match state {
+            Some(n) => format!("\"{}-{n}\"", self.nonce),
+            None => format!("\"{}\"", uuid::Uuid::new_v4()),
+        }
+    }
+    /// Count in a write that runs beside others.
+    pub(crate) async fn write(&self) -> RevisionWrite<'_> {
+        let gate = self.gate.read().await;
+        self.started.fetch_add(1, Ordering::AcqRel);
+        RevisionWrite {
+            finished: self.finished.clone(),
+            _gate: Some(gate),
+        }
+    }
+    /// Count in a write while already holding [`Self::exclusive`].
+    pub(crate) fn begin(&self) -> RevisionWrite<'static> {
+        self.started.fetch_add(1, Ordering::AcqRel);
+        RevisionWrite {
+            finished: self.finished.clone(),
+            _gate: None,
+        }
+    }
+    /// Hold every other write off.
+    pub(crate) async fn exclusive(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.gate.write().await
     }
 }
 
@@ -1536,5 +1624,57 @@ mod config_tests {
             ]))
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::Revision;
+
+    #[tokio::test]
+    async fn writes_run_together_and_a_state_is_named_only_when_quiet() {
+        let revision = Revision::new();
+        let quiet = revision.current().expect("nothing in flight");
+        let named = revision.etag(Some(quiet));
+        assert_eq!(
+            revision.etag(revision.current()),
+            named,
+            "stable while quiet"
+        );
+
+        // Two unconditional writes hold the gate together.
+        let a = revision.write().await;
+        let b = revision.write().await;
+        assert_eq!(
+            revision.current(),
+            None,
+            "no state while writes are in flight"
+        );
+        assert_ne!(
+            revision.etag(None),
+            revision.etag(None),
+            "an unnamed state matches nothing"
+        );
+        drop(a);
+        assert_eq!(revision.current(), None);
+        drop(b);
+        let after = revision.current().expect("quiet again");
+        assert_ne!(
+            revision.etag(Some(after)),
+            named,
+            "every write moves the revision"
+        );
+
+        // A conditional write excludes the others until it is done.
+        let exclusive = revision.exclusive().await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), revision.write())
+                .await
+                .is_err(),
+            "an unconditional write waits for the conditional one"
+        );
+        drop(revision.begin());
+        drop(exclusive);
+        let _ = revision.write().await;
     }
 }

@@ -1700,25 +1700,9 @@ impl Engine {
             .with_batch_size(1024)
             .build(Cursor::new(ndjson))?
             .collect::<Result<Vec<RecordBatch>, _>>()?;
-        let mut next = self
-            .reserve_seq(
-                name,
-                &stream,
-                decoded.iter().map(|b| b.num_rows() as u64).sum(),
-            )
+        let schema = stream.config.schema.clone();
+        self.append_in_order(name, &stream, decoded, &schema)
             .await?;
-        let mut batches = Vec::with_capacity(decoded.len());
-        for batch in decoded {
-            let rows = batch.num_rows() as u64;
-            batches.push(conform_batch(
-                &stream.definition,
-                &stream.config.schema,
-                batch,
-                next,
-            )?);
-            next = next.saturating_add(rows);
-        }
-        self.append_prepared(&stream, batches).await?;
         stream.version.fetch_add(1, Ordering::AcqRel);
         Ok(count)
     }
@@ -1744,25 +1728,84 @@ impl Engine {
         }
         let stream = self.stream(name).await?;
         let full = stream.config.schema.clone();
-        let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
-        let mut next = self.reserve_seq(name, &stream, rows).await?;
-        let mut prepared = Vec::with_capacity(batches.len());
-        for batch in batches {
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            let rows = batch.num_rows() as u64;
-            prepared.push(conform_batch(&stream.definition, &full, batch, next)?);
-            next = next.saturating_add(rows);
-        }
-        if prepared.is_empty() {
+        if !self.append_in_order(name, &stream, batches, &full).await? {
             return Ok(stream.version.load(Ordering::Acquire));
         }
-        self.append_prepared(&stream, prepared).await?;
         self.maybe_compact(&stream).await;
         Ok(stream.version.fetch_add(1, Ordering::AcqRel) + 1)
     }
-    /// Claim `rows` consecutive arrival numbers for a stream.
+    /// Number `batches` with the stream's next arrival numbers and put them
+    /// in the memtable, both under the stream's counter, then wait for the
+    /// WAL with the counter released. Arrival order and the order rows land
+    /// in therefore agree, so the newest row for a key is also the one with
+    /// the highest arrival number, while concurrent appends still reach the
+    /// WAL together instead of one round trip at a time. Returns whether
+    /// there was anything to write.
+    async fn append_in_order(
+        &self,
+        name: &str,
+        stream: &Arc<Stream>,
+        batches: Vec<RecordBatch>,
+        schema: &Arc<Schema>,
+    ) -> Result<bool, Error> {
+        let (prepared, queued) = {
+            let mut seq = stream.seq.lock().await;
+            self.seed_seq(name, &mut seq).await?;
+            let mut next = seq.expect("seeded");
+            let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
+            *seq = Some(next.saturating_add(rows.max(1)));
+            let mut prepared = Vec::with_capacity(batches.len());
+            for batch in batches {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let rows = batch.num_rows() as u64;
+                prepared.push(conform_batch(&stream.definition, schema, batch, next)?);
+                next = next.saturating_add(rows);
+            }
+            if prepared.is_empty() {
+                return Ok(false);
+            }
+            let queued = async {
+                let table = stream.shared().await?;
+                let epoch = table.writer_epoch();
+                let pending = table.enqueue(prepared.clone()).await?;
+                Ok::<_, Error>((epoch, pending))
+            }
+            .await;
+            (prepared, queued)
+        };
+        let durable = match queued {
+            Ok((epoch, pending)) => pending
+                .durable()
+                .await
+                .map(|()| epoch)
+                .map_err(|e| Box::new(e) as Error),
+            Err(error) => Err(error),
+        };
+        match durable {
+            // Acknowledge only as the owner, at the epoch this writer holds,
+            // checked after the rows are durable.
+            Ok(epoch) => {
+                if !self.owners.confirm(&stream.definition.name, epoch) {
+                    close_writer(stream).await;
+                    return Err(Box::new(StaleOwner(stream.definition.name.clone())));
+                }
+                Ok(true)
+            }
+            // A fenced writer persisted none of these rows; reclaim it and
+            // write them again, as any append does.
+            Err(error) if walleye_lance::writer_fence_reason(&*error).is_some() => {
+                self.append_prepared(stream, prepared).await?;
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    /// Make sure `seq` holds the stream's next arrival number. A key claimed
+    /// from a release starts where its last owner stopped, which that owner
+    /// wrote into the release; anything else scans the table for its
+    /// highest, once per process. Returns which it was.
     ///
     /// The first claim after opening has to learn where the stream left off,
     /// because the counter lives in memory and the rows outlive the process.
@@ -1770,17 +1813,6 @@ impl Engine {
     /// clock, so a clock that steps backwards can still not hand out a number
     /// a consumer has already passed. Handing out a number below a cursor
     /// would hide those rows from it for good.
-    async fn reserve_seq(&self, name: &str, stream: &Arc<Stream>, rows: u64) -> Result<u64, Error> {
-        let mut seq = stream.seq.lock().await;
-        self.seed_seq(name, &mut seq).await?;
-        let next = seq.expect("seeded");
-        *seq = Some(next.saturating_add(rows.max(1)));
-        Ok(next)
-    }
-    /// Make sure `seq` holds the stream's next arrival number. A key claimed
-    /// from a release starts where its last owner stopped, which that owner
-    /// wrote into the release; anything else scans the table for its
-    /// highest, once per process. Returns which it was.
     async fn seed_seq(&self, name: &str, seq: &mut Option<u64>) -> Result<&'static str, Error> {
         if let Some(next) = self.owners.take_handed_seq(name) {
             *seq = Some(seq.unwrap_or(0).max(next).max(now_micros()));
@@ -2427,7 +2459,7 @@ impl Engine {
         let started = Instant::now();
         let stream = self.streams.lock().await.get(name).cloned();
         // The arrival counter before the writer slot, the order every write
-        // takes them in: `reserve_seq` holds the counter while its first
+        // takes them in: `append_in_order` holds the counter while its first
         // seeding reads the table through the writer. Taken the other way
         // round, a first write racing a release waits for the writer while the
         // release waits for the counter, until the writer's client gives up.
