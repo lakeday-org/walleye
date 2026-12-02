@@ -332,8 +332,10 @@ pub struct Table {
     /// Whether this writer has already said, in shared storage, that it is
     /// holding rows nobody else can read. Set on the first append after a
     /// drain and cleared by the next checkpoint, so the note costs one put a
-    /// flush rather than one an append. See [`crate::open_tail`].
-    tail_noted: bool,
+    /// flush rather than one an append. See [`crate::open_tail`]. Atomic
+    /// because appends run concurrently: two that race may both write the
+    /// note, which is idempotent, and neither acknowledges a row before it.
+    tail_noted: std::sync::atomic::AtomicBool,
 }
 
 /// Emit bounded, stage-level open diagnostics without exposing a dataset URI,
@@ -633,13 +635,17 @@ impl Table {
             storage,
             durability,
             sstables,
-            tail_noted: false,
+            tail_noted: std::sync::atomic::AtomicBool::new(false),
         })
     }
     /// Acknowledge only after the configured WAL authority accepts the Arrow IPC entry.
     /// Batches are put in slices of at most [`Self::PUT_ROWS`] rows, each its
     /// own WAL entry, so a large insert can roll across memtables.
-    pub async fn append(&mut self, batches: Vec<RecordBatch>) -> lance::Result<()> {
+    ///
+    /// Appends share the table: the writer orders concurrent puts itself and
+    /// commits the ones waiting together in one WAL write, so callers should
+    /// not serialize them.
+    pub async fn append(&self, batches: Vec<RecordBatch>) -> lance::Result<()> {
         // Before the rows, not after: a note left for a write that then fails
         // costs a successor one refusal it did not need, and a note missing
         // for a write that succeeded costs it the rows.
@@ -792,8 +798,9 @@ impl Table {
     /// Say, in shared storage, that this writer is holding acknowledged rows
     /// that are only in its own log. Cheap and idempotent after the first
     /// call, because the flag is what decides whether a put happens at all.
-    async fn note_open_tail(&mut self) {
-        if self.tail_noted {
+    async fn note_open_tail(&self) {
+        use std::sync::atomic::Ordering;
+        if self.tail_noted.load(Ordering::Acquire) {
             return;
         }
         let Ok(store) = self.dataset.object_store(None).await else {
@@ -809,7 +816,9 @@ impl Table {
         // costs a successor its safety check, and losing the write costs the
         // caller its row. Say so loudly instead.
         match crate::open_tail::write(&store, &base, self.config.shard_id, &note).await {
-            Ok(()) => self.tail_noted = true,
+            Ok(()) => self
+                .tail_noted
+                .store(true, std::sync::atomic::Ordering::Release),
             Err(error) => eprintln!(
                 "walleye.storage open_tail stream={} outcome=unwritten error={error}",
                 self.config.stream
@@ -830,7 +839,8 @@ impl Table {
             );
             return;
         }
-        self.tail_noted = false;
+        self.tail_noted
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// The MemWAL writer epoch this table claimed when it opened.

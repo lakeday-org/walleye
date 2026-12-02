@@ -421,3 +421,35 @@ fn a_primary_key_lance_cannot_hash_is_refused_at_create() {
         "{error}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_appends_share_the_writer_and_every_row_lands_once() {
+    let d = tempfile::tempdir().unwrap();
+    let (table, schema) = keyed_table(d.path()).await;
+    let appends = (0..16i64).map(|n| {
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(
+                    (n * 100..n * 100 + 100).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(vec!["x"; 100])),
+            ],
+        )
+        .unwrap();
+        table.append(vec![batch])
+    });
+    for outcome in futures::future::join_all(appends).await {
+        outcome.unwrap();
+    }
+    let mut table = table;
+    table.checkpoint().await.unwrap();
+    let rows: usize = table
+        .scan(None, 10_000)
+        .await
+        .unwrap()
+        .iter()
+        .map(|b| b.num_rows())
+        .sum();
+    assert_eq!(rows, 1600);
+}

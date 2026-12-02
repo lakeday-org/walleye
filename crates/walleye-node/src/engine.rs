@@ -19,7 +19,7 @@ use std::{
     },
     time::Instant,
 };
-use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, RwLock};
+use tokio::sync::{Mutex, RwLock, RwLockMappedWriteGuard, RwLockReadGuard, RwLockWriteGuard};
 use walleye_bitr::{HttpReplica, QuorumWriter};
 use walleye_lance::{
     BitrWalBackend, CachedStorage, CompactionResult, JsonSchema, LanceDurability,
@@ -422,7 +422,9 @@ struct Stream {
     /// Bitr quorum writer in cluster mode; the WAL backend is minted per open
     /// so its epoch matches the MemWAL claim.
     bitr: Option<Arc<QuorumWriter>>,
-    table: Mutex<Option<Table>>,
+    /// Shared by appends and reads, which the writer and snapshots handle
+    /// concurrently; held alone by whatever opens, closes or replaces it.
+    table: RwLock<Option<Table>>,
     /// Monotonic write version reported to LanceDB clients.
     version: AtomicU64,
     /// When this stream's table was last used, for closing idle tables and
@@ -517,7 +519,7 @@ impl Stream {
             }
         }
         *self.claimed_at.lock().await = None;
-        let taken = self.table.lock().await.take();
+        let taken = self.table.write().await.take();
         let Some(table) = taken else {
             return false;
         };
@@ -656,9 +658,33 @@ impl Stream {
         Ok(table)
     }
 
-    async fn table(&self) -> Result<MappedMutexGuard<'_, Table>, Error> {
+    /// The open table for an append or a read, opening it first if needed.
+    /// Many may hold it at once; see [`Self::table`] for sole use.
+    async fn shared(&self) -> Result<RwLockReadGuard<'_, Table>, Error> {
+        {
+            let table = self.table.read().await;
+            if table.is_some() {
+                *self.last_used.lock().await = Instant::now();
+                return Ok(RwLockReadGuard::map(table, |table| {
+                    table.as_ref().expect("initialized writer")
+                }));
+            }
+        }
+        Ok(RwLockReadGuard::map(
+            self.opened().await?.downgrade(),
+            |table| table.as_ref().expect("initialized writer"),
+        ))
+    }
+    /// The open table, held alone, opening it first if needed.
+    async fn table(&self) -> Result<RwLockMappedWriteGuard<'_, Table>, Error> {
+        Ok(RwLockWriteGuard::map(self.opened().await?, |table| {
+            table.as_mut().expect("initialized writer")
+        }))
+    }
+    /// The table slot, held alone and holding an open table.
+    async fn opened(&self) -> Result<RwLockWriteGuard<'_, Option<Table>>, Error> {
         *self.last_used.lock().await = Instant::now();
-        let mut table = self.table.lock().await;
+        let mut table = self.table.write().await;
         if table.is_none() {
             // Fail closed before opening: a writer we cannot afford must not
             // exist. Memtable plus unflushed bound, plus the in-memory vector
@@ -707,9 +733,7 @@ impl Stream {
             *table = Some(opened);
             *self.claimed_at.lock().await = Some(Instant::now());
         }
-        Ok(MutexGuard::map(table, |table| {
-            table.as_mut().expect("initialized writer")
-        }))
+        Ok(table)
     }
 }
 #[async_trait::async_trait]
@@ -721,7 +745,7 @@ impl SnapshotSource for Stream {
     async fn snapshot(&self) -> Result<TableSnapshot, walleye_lance::LanceError> {
         for attempt in 0..Engine::RECLAIM_ATTEMPTS {
             let outcome = async {
-                let table = self.table().await.map_err(|e| {
+                let table = self.shared().await.map_err(|e| {
                     match walleye_lance::writer_fence_reason(&*e) {
                         // Keep the typed fence: a reader must be able to tell
                         // a dead handle from a dead stream too.
@@ -957,7 +981,7 @@ impl Engine {
                 config,
                 bitr: self.writer.clone(),
                 storage: self.cache.storage.clone(),
-                table: Mutex::new(None),
+                table: RwLock::new(None),
                 version: AtomicU64::new(1),
                 last_used: Mutex::new(Instant::now()),
                 compacting: std::sync::atomic::AtomicBool::new(false),
@@ -1801,7 +1825,7 @@ impl Engine {
         // caller sees a slower write rather than a refused one.
         for attempt in 0..Self::RECLAIM_ATTEMPTS {
             let outcome = async {
-                let mut table = stream.table().await?;
+                let table = stream.shared().await?;
                 let epoch = table.writer_epoch();
                 table.append(batches.clone()).await?;
                 // Acknowledge only as the owner, at the epoch this writer
@@ -1884,7 +1908,7 @@ impl Engine {
         let mut closed = 0;
         for stream in streams {
             // Never wait: a stream in use is by definition not idle.
-            let Ok(mut table) = stream.table.try_lock() else {
+            let Ok(mut table) = stream.table.try_write() else {
                 continue;
             };
             if table.is_none() {
@@ -1951,7 +1975,7 @@ impl Engine {
     }
     pub async fn lsm_stats(&self, name: &str) -> Result<LsmStats, Error> {
         let stream = self.stream(name).await?;
-        Ok(stream.table().await?.lsm_stats().await?)
+        Ok(stream.shared().await?.lsm_stats().await?)
     }
     /// Open every stream this node owns and warm its generations, so the
     /// first request after startup does not pay the writer open, WAL replay,
@@ -2002,7 +2026,7 @@ impl Engine {
                     let stream = self.stream(&name).await?;
                     // Read what to open under the writer, open it without:
                     // a write that arrives meanwhile does not wait for it.
-                    let warmer = stream.table().await?.warmer().await?;
+                    let warmer = stream.shared().await?.warmer().await?;
                     let generations = match warmer {
                         Some(warmer) => warmer.run().await?,
                         None => 0,
@@ -2090,7 +2114,7 @@ impl Engine {
     /// Remove the catalog entry and every object under the table's data prefix.
     pub async fn drop_table(&self, name: &str) -> Result<(), Error> {
         let stream = self.stream(name).await?;
-        if let Some(mut table) = stream.table.lock().await.take() {
+        if let Some(mut table) = stream.table.write().await.take() {
             let _ = table.checkpoint().await;
             let _ = table.close().await;
         }
@@ -2175,7 +2199,7 @@ impl Engine {
                     return Err(error.into());
                 }
             }
-            if let Some(mut table) = stream.table.lock().await.take() {
+            if let Some(mut table) = stream.table.write().await.take() {
                 let _ = table.checkpoint().await;
                 table.close().await?;
             }
@@ -2224,7 +2248,7 @@ impl Engine {
                     return Err(error.into());
                 }
             }
-            if let Some(mut table) = stream.table.lock().await.take() {
+            if let Some(mut table) = stream.table.write().await.take() {
                 let _ = table.checkpoint().await;
                 table.close().await?;
             }
@@ -2413,7 +2437,7 @@ impl Engine {
         };
         let guard = match &stream {
             Some(stream) => {
-                let mut guard = stream.table.lock().await;
+                let mut guard = stream.table.write().await;
                 if let Some(mut table) = guard.take() {
                     if let Err(error) = table.checkpoint().await {
                         eprintln!(
@@ -2495,7 +2519,7 @@ impl Drop for Engine {
 }
 /// Close a table's writer without flushing it, and return its memory.
 async fn close_writer(stream: &Stream) {
-    let taken = stream.table.lock().await.take();
+    let taken = stream.table.write().await.take();
     if let Some(table) = taken {
         let closing = tokio::time::timeout(std::time::Duration::from_secs(10), table.close());
         if closing.await.is_err() {
@@ -2532,7 +2556,7 @@ async fn compact_stream(
     required: bool,
 ) -> Result<Option<CompactionResult>, Error> {
     let (compactor, stats) = {
-        let table = stream.table().await?;
+        let table = stream.shared().await?;
         (table.compactor(), table.lsm_stats().await?)
     };
     let Some(compactor) = compactor else {
