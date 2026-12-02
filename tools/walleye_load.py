@@ -38,6 +38,12 @@ def keyed(schema: pa.Schema, key: str) -> pa.Schema:
     fields = []
     for f in schema:
         if f.name == key:
+            # Lance hashes keys of these types only. The node accepts a table
+            # keyed on anything else and then fails every read of it.
+            t = f.type
+            if not (pa.types.is_integer(t) or pa.types.is_boolean(t) or pa.types.is_string(t)
+                    or pa.types.is_large_string(t) or pa.types.is_binary(t) or pa.types.is_large_binary(t)):
+                raise ValueError(f"key {key!r} is {t}; a key must be an integer, boolean, string or binary")
             f = f.with_nullable(False).with_metadata({PK_METADATA_KEY: b"true"})
         fields.append(f)
     if key not in schema.names:

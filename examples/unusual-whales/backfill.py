@@ -102,6 +102,7 @@ FLOW_ALERTS = pa.schema([
 ])
 
 MARKET_TIDE = pa.schema([
+    ("id", S),  # the timestamp as UTC text: Lance cannot key on a timestamp
     ("timestamp", UTC_US), ("date", D), ("net_call_premium", F), ("net_put_premium", F), ("net_volume", I),
     ("spy_open", F), ("spy_high", F), ("spy_low", F), ("spy_close", F),
     ("qqq_open", F), ("qqq_high", F), ("qqq_low", F), ("qqq_close", F),
@@ -132,11 +133,14 @@ def flow_alerts_day(day: date) -> list[dict[str, Any]]:
 
 def market_tide_day(day: date) -> list[dict[str, Any]]:
     try:
-        return rows_of(get("/api/market/market-tide", {"date": day.isoformat()}))
+        rows = rows_of(get("/api/market/market-tide", {"date": day.isoformat()}))
     except Refused as e:
         if e.status in (400, 404):  # a weekend, a holiday, or a day not yet closed
             return []
         raise
+    for r in rows:
+        r["id"] = iso(datetime.fromisoformat(r["timestamp"]))
+    return rows
 
 
 @dataclass
@@ -150,7 +154,7 @@ class Dataset:
 
 DATASETS = {
     "flow_alerts": Dataset("uw_flow_alerts", FLOW_ALERTS, "id", flow_alerts_day, weekdays_only=False),
-    "market_tide": Dataset("uw_market_tide", MARKET_TIDE, "timestamp", market_tide_day, weekdays_only=True),
+    "market_tide": Dataset("uw_market_tide", MARKET_TIDE, "id", market_tide_day, weekdays_only=True),
 }
 
 
