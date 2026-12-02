@@ -1,0 +1,236 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["lancedb>=0.25", "pyarrow>=18"]
+# ///
+"""Backfill the Unusual Whales full option tape into Walleye, keeping the raw files.
+
+    source ~/.config/walleye/env.sh        # AWS_* for the archive bucket, WALLEYE_TOKEN, UW key
+    uv run examples/unusual-whales/full_tape.py [--start 2024-01-04] [--end YYYY-MM-DD] [--archive s3://uw-raw/full-tape]
+
+One market day at a time, oldest first:
+
+  1. the day's ZIP is downloaded from the provider (one CSV of every option
+     trade, 0.6 to 2 GB compressed);
+  2. it is copied unchanged to the archive bucket, so the history never again
+     depends on one store or on the provider still offering it;
+  3. the CSV is streamed through Arrow and written to `uw_option_trades`,
+     keyed on the trade's id, with several inserts in flight at once;
+  4. the local file is deleted and the day is recorded as finished.
+
+A day already in the archive is read from there instead of the provider. A
+rerun skips finished days, and a day that is loaded twice is stored once.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.csv as csv
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from walleye_load import TableSink  # noqa: E402
+
+API = "https://api.unusualwhales.com/api/option-trades/full-tape/"
+EARLIEST = date(2024, 1, 4)
+TABLE = "uw_option_trades"
+WORK = Path(os.environ.get("UW_BACKFILL_STATE", Path.home() / "data" / "walleye-backfill"))
+
+UTC = pa.timestamp("us", tz="UTC")
+F, I, S, B, D = pa.float64(), pa.int64(), pa.string(), pa.bool_(), pa.date32()
+SCHEMA = pa.schema([
+    ("id", S), ("underlying_symbol", S), ("executed_at", UTC), ("created_at", UTC),
+    ("option_chain_id", S), ("option_type", S), ("expiry", D), ("strike", F),
+    ("price", F), ("size", I), ("premium", F), ("nbbo_bid", F), ("nbbo_ask", F),
+    ("ewma_nbbo_bid", F), ("ewma_nbbo_ask", F), ("underlying_price", F),
+    ("volume", I), ("open_interest", I), ("implied_volatility", F),
+    ("delta", F), ("gamma", F), ("theta", F), ("vega", F), ("rho", F), ("theo", F),
+    ("report_flags", S), ("tags", S), ("aggregated_trade_id", S), ("upstream_condition_detail", S),
+    ("market_center_locate", S), ("canceled", B), ("trade_id", S), ("exchange", S),
+    ("ask_vol", I), ("bid_vol", I), ("no_side_vol", I), ("mid_vol", I), ("multi_vol", I), ("stock_multi_vol", I),
+])
+# Timestamps arrive as "2024-01-04 21:59:51.048851+00", which Arrow casts once
+# the offset is written out in full, so they are read as text first.
+CSV_TYPES = {f.name: (S if f.type == UTC else f.type) for f in SCHEMA}
+
+
+def log(msg: str) -> None:
+    print(f"{datetime.now():%H:%M:%S} {msg}", flush=True)
+
+
+def provider_url(day: date) -> str | None:
+    """The signed download for `day`, or None when the provider has no tape for it."""
+    key = os.environ["UNUSUAL_WHALES_API_KEY"]
+
+    class Hold(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+
+    request = urllib.request.Request(API + day.isoformat(), headers={"Authorization": f"Bearer {key}"})
+    for attempt in range(1, 9):
+        try:
+            urllib.request.build_opener(Hold).open(request, timeout=60)
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307):
+                return e.headers["Location"]
+            if e.code in (400, 404):
+                return None
+            if e.code == 429 or e.code >= 500:
+                time.sleep(min(2**attempt, 120))
+                continue
+            raise RuntimeError(f"{day}: HTTP {e.code} {e.read()[:300]!r}") from e
+        except (urllib.error.URLError, TimeoutError):
+            time.sleep(min(2**attempt, 120))
+    raise RuntimeError(f"{day}: provider did not answer")
+
+
+def archived(archive: str, day: date) -> bool:
+    return subprocess.run(["aws", "s3", "ls", f"{archive}/{day}.zip", "--endpoint-url", os.environ["AWS_ENDPOINT"]],
+                          capture_output=True).returncode == 0
+
+
+def fetch(day: date, archive: str) -> Path | None:
+    """The day's ZIP on local disk, from the archive if it is there, else the provider."""
+    path = WORK / "tape" / f"{day}.zip"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        if not archived(archive, day):
+            subprocess.run(["aws", "s3", "cp", str(path), f"{archive}/{day}.zip", "--only-show-errors",
+                            "--endpoint-url", os.environ["AWS_ENDPOINT"]], check=True)
+        return path
+    part = path.with_suffix(".part")
+    if archived(archive, day):
+        subprocess.run(["aws", "s3", "cp", f"{archive}/{day}.zip", str(part), "--only-show-errors",
+                        "--endpoint-url", os.environ["AWS_ENDPOINT"]], check=True)
+    else:
+        url = provider_url(day)
+        if url is None:
+            return None
+        with urllib.request.urlopen(url, timeout=900) as r, part.open("wb") as f:
+            shutil.copyfileobj(r, f, 16 << 20)
+        zipfile.ZipFile(part).testzip()  # a truncated download fails here, not halfway through the load
+        subprocess.run(["aws", "s3", "cp", str(part), f"{archive}/{day}.zip", "--only-show-errors",
+                        "--endpoint-url", os.environ["AWS_ENDPOINT"]], check=True)
+    part.rename(path)
+    return path
+
+
+def archive_only(days: list[date], archive: str, parallel: int) -> None:
+    """Copy each day's ZIP from the provider to the archive, loading nothing."""
+    state = WORK / "full_tape.archived"
+    done = set(state.read_text().split()) if state.exists() else set()
+    days = [d for d in days if d.isoformat() not in done]
+    log(f"archive: {len(days)} days to copy to {archive}")
+
+    def one(day: date) -> tuple[date, str]:
+        if archived(archive, day):
+            return day, "already archived"
+        path = fetch(day, archive)
+        if path is None:
+            return day, "no tape (holiday)"
+        size = path.stat().st_size
+        path.unlink()
+        return day, f"{size / 1e6:,.0f} MB"
+
+    with ThreadPoolExecutor(parallel) as pool:
+        for n, f in enumerate([pool.submit(one, d) for d in days], 1):
+            day, what = f.result()
+            with state.open("a") as s:
+                s.write(day.isoformat() + "\n")
+            log(f"archive {n}/{len(days)}: {day} {what}")
+
+
+def batches(path: Path):
+    with zipfile.ZipFile(path) as z:
+        member = next(n for n in z.namelist() if n.endswith(".csv"))
+        with z.open(member) as stream:
+            reader = csv.open_csv(
+                stream,
+                read_options=csv.ReadOptions(block_size=32 << 20),
+                convert_options=csv.ConvertOptions(
+                    column_types=CSV_TYPES, include_columns=SCHEMA.names, null_values=[""],
+                    strings_can_be_null=True, true_values=["t", "true"], false_values=["f", "false"],
+                ),
+            )
+            for batch in reader:
+                cols = {}
+                for f in SCHEMA:
+                    col = batch.column(f.name)
+                    if f.type == UTC:
+                        col = pc.cast(pc.replace_substring_regex(col, r"([+-]\d\d)$", r"\1:00"), UTC)
+                    cols[f.name] = col
+                yield pa.RecordBatch.from_pydict(cols, schema=SCHEMA)
+
+
+def load(day: date, path: Path, sink: TableSink, inflight: int) -> int:
+    rows, t0 = 0, time.time()
+    with ThreadPoolExecutor(inflight) as pool:
+        pending = set()
+        for batch in batches(path):
+            pending.add(pool.submit(sink.write_batch, batch))
+            if len(pending) >= inflight * 2:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                before = rows
+                rows += sum(f.result() for f in done)
+                if rows // 1_000_000 > before // 1_000_000:
+                    log(f"{day}: {rows:,} rows so far ({rows / (time.time() - t0):,.0f}/s)")
+        rows += sum(f.result() for f in pending)
+    log(f"{day}: {rows:,} rows in {time.time() - t0:,.0f}s ({rows / max(time.time() - t0, 1e-9):,.0f}/s)")
+    return rows
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--start", type=date.fromisoformat, default=EARLIEST)
+    p.add_argument("--end", type=date.fromisoformat, default=datetime.now(timezone.utc).date(),
+                   help="exclusive; the default leaves out today, whose tape is published after the close")
+    p.add_argument("--archive", default="s3://uw-raw/full-tape")
+    p.add_argument("--inflight", type=int, default=8, help="inserts in flight at once")
+    p.add_argument("--keep-local", action="store_true")
+    p.add_argument("--archive-only", action="store_true", help="copy the raw files to the archive and load nothing")
+    p.add_argument("--parallel", type=int, default=4, help="days copied at once with --archive-only")
+    a = p.parse_args()
+
+    if a.archive_only:
+        days = [a.start + timedelta(n) for n in range((a.end - a.start).days)]
+        archive_only([d for d in days if d.weekday() < 5], a.archive, a.parallel)
+        return 0
+
+    state = WORK / "full_tape.done"
+    done = set(state.read_text().split()) if state.exists() else set()
+    days = [a.start + timedelta(n) for n in range((a.end - a.start).days)]
+    days = [d for d in days if d.weekday() < 5 and d.isoformat() not in done]
+    sink = TableSink.connect(TABLE, SCHEMA, key="id")
+    log(f"full tape: {len(days)} days to load into {TABLE} ({len(done)} already done)")
+
+    # Download the next day while the current one loads.
+    with ThreadPoolExecutor(1) as prefetch:
+        nxt = prefetch.submit(fetch, days[0], a.archive) if days else None
+        for i, day in enumerate(days):
+            path = nxt.result()
+            nxt = prefetch.submit(fetch, days[i + 1], a.archive) if i + 1 < len(days) else None
+            if path is None:
+                log(f"{day}: no tape (holiday)")
+            else:
+                load(day, path, sink, a.inflight)
+                if not a.keep_local:
+                    path.unlink()
+            with state.open("a") as s:
+                s.write(day.isoformat() + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

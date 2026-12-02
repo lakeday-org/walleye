@@ -104,6 +104,29 @@ class TableSink:
             self.rows_written += sent
         return sent
 
+    def write_batch(self, batch: pa.RecordBatch | pa.Table) -> int:
+        """Write Arrow data that already has this table's columns.
+
+        This is the path for large sources: columns are cast as a whole, with
+        no per-row Python, and columns the table lacks are dropped.
+        """
+        table = batch if isinstance(batch, pa.Table) else pa.Table.from_batches([batch])
+        columns = []
+        for f in self.schema:
+            if f.name in table.column_names:
+                columns.append(table.column(f.name).cast(f.type))
+            else:
+                columns.append(pa.nulls(table.num_rows, f.type))
+        table = pa.Table.from_arrays(columns, schema=self.schema)
+        sent = 0
+        for piece in table.to_batches():
+            for part in _split(piece):
+                self._add(part)
+                sent += part.num_rows
+        with self._lock:
+            self.rows_written += sent
+        return sent
+
     def _add(self, batch: pa.RecordBatch) -> None:
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
