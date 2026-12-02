@@ -114,6 +114,9 @@ pub struct TableConfig {
     /// How long the writer's active memtable may hold rows before it rotates,
     /// regardless of size. Defaults to [`Table::MEMTABLE_AGE`].
     pub memtable_max_age: Duration,
+    /// Memtable size for a table with no in-memory index to bound it. See
+    /// [`Self::memtable_limits`]. Defaults to [`Table::MEMTABLE_BYTES`].
+    pub memtable_bytes: usize,
     pub text_indexes: Vec<TextIndexSpec>,
     /// Which write-ahead log this writer appends to, as a name every process
     /// writing this stream would spell the same way: a Bitr gateway's address,
@@ -150,6 +153,35 @@ impl TableConfig {
                 "table requires existing primary-key columns",
             ));
         }
+        // Reads hash the key to keep the newest row per key, and the hash
+        // takes only these types. A table keyed on anything else could be
+        // created and written, and then every read of it failed.
+        for key in &primary_keys {
+            use arrow_schema::DataType::*;
+            let kind = schema.field_with_name(key).map(|f| f.data_type().clone());
+            if !matches!(
+                kind,
+                Ok(Int8
+                    | Int16
+                    | Int32
+                    | Int64
+                    | UInt8
+                    | UInt16
+                    | UInt32
+                    | UInt64
+                    | Boolean
+                    | Utf8
+                    | LargeUtf8
+                    | Binary
+                    | LargeBinary)
+            ) {
+                return Err(lance::Error::invalid_input(format!(
+                    "primary key {key} is {}; a primary key must be an integer, boolean, string \
+                     or binary column",
+                    kind.map(|k| k.to_string()).unwrap_or_default()
+                )));
+            }
+        }
         let fields = schema
             .fields()
             .iter()
@@ -177,6 +209,7 @@ impl TableConfig {
             stream,
             vector_indexes: Vec::new(),
             memtable_max_age: Table::MEMTABLE_AGE,
+            memtable_bytes: Table::MEMTABLE_BYTES,
             text_indexes: Vec::new(),
             log: None,
         })
@@ -206,6 +239,41 @@ impl TableConfig {
     pub fn with_memtable_max_age(mut self, age: Duration) -> Self {
         self.memtable_max_age = age;
         self
+    }
+    /// Size memtables for a table without vector or text indexes. A table
+    /// with either keeps [`Table::MEMTABLE_BYTES`], because its in-memory
+    /// index is what bounds it. Never below that.
+    #[must_use]
+    pub fn with_memtable_bytes(mut self, bytes: usize) -> Self {
+        self.memtable_bytes = bytes.max(Table::MEMTABLE_BYTES);
+        self
+    }
+    /// How large this table's memtables grow, and how large one put may be.
+    ///
+    /// A vector or text index lives in memory beside the memtable and is
+    /// sized for [`Table::MEMTABLE_ROWS`] rows, so a table with one keeps the
+    /// small, row-bounded memtable that index needs. A table with neither has
+    /// nothing in memory but the rows themselves: its memtable is bounded by
+    /// bytes alone, a put is not cut into slices, and each flushed generation
+    /// is as large as the memtable. That is what lets a bulk load write a few
+    /// large generations instead of a great many small ones.
+    pub fn memtable_limits(&self) -> MemtableLimits {
+        if !self.vector_indexes.is_empty() || !self.text_indexes.is_empty() {
+            return MemtableLimits {
+                bytes: Table::MEMTABLE_BYTES,
+                rows: Table::MEMTABLE_ROWS,
+                put_rows: Table::PUT_ROWS,
+                unflushed_bytes: Table::UNFLUSHED_BYTES,
+            };
+        }
+        let bytes = self.memtable_bytes.max(Table::MEMTABLE_BYTES);
+        MemtableLimits {
+            bytes,
+            // No index preallocates by rows, so rows bound nothing here.
+            rows: usize::MAX / 4,
+            put_rows: usize::MAX / 8,
+            unflushed_bytes: bytes * 2,
+        }
     }
     pub fn with_vector_indexes(mut self, specs: Vec<VectorIndexSpec>) -> lance::Result<Self> {
         for spec in &specs {
@@ -316,9 +384,25 @@ fn open_error_kind(error: &lance::Error) -> &'static str {
     }
 }
 
+/// What [`TableConfig::memtable_limits`] opens a writer with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemtableLimits {
+    /// One memtable's bytes before it freezes.
+    pub bytes: usize,
+    /// One memtable's row capacity; it freezes at half.
+    pub rows: usize,
+    /// Largest single WAL entry, in rows.
+    pub put_rows: usize,
+    /// Frozen memtables waiting to flush before a put waits for them.
+    pub unflushed_bytes: usize,
+}
+
 impl Table {
-    /// Upper bound on one memtable's bytes.
+    /// Upper bound on one memtable's bytes for a table with an in-memory
+    /// index, and the least any table uses.
     pub const MEMTABLE_BYTES: usize = 16 * 1024 * 1024;
+    /// Frozen memtables a table with an in-memory index may hold unflushed.
+    pub const UNFLUSHED_BYTES: usize = 32 * 1024 * 1024;
     /// Row capacity of a memtable's in-memory vector graph.
     pub const MEMTABLE_ROWS: usize = 100_000;
     /// Largest single put; see `open` for why it is half the row capacity.
@@ -458,12 +542,13 @@ impl Table {
         // rows and a put is never split across memtables, so appends are
         // chunked to PUT_ROWS rows and the writer freezes a memtable once it
         // holds half its row capacity. A memtable never exceeds MEMTABLE_ROWS.
+        let limits = config.memtable_limits();
         let mut writer_config = ShardWriterConfig::new(config.shard_id)
             .with_durable_write(true)
             .with_max_wal_flush_interval(Duration::from_millis(10))
-            .with_max_memtable_size(Self::MEMTABLE_BYTES)
-            .with_max_memtable_rows(Self::MEMTABLE_ROWS)
-            .with_max_unflushed_memtable_bytes(32 * 1024 * 1024)
+            .with_max_memtable_size(limits.bytes)
+            .with_max_memtable_rows(limits.rows)
+            .with_max_unflushed_memtable_bytes(limits.unflushed_bytes)
             .with_max_memtable_age(Some(config.memtable_max_age));
         if let LanceDurability::Bitr(backend) = &durability {
             if backend.stream() != config.stream
@@ -559,12 +644,13 @@ impl Table {
         // costs a successor one refusal it did not need, and a note missing
         // for a write that succeeded costs it the rows.
         self.note_open_tail().await;
+        let put_rows = self.config.memtable_limits().put_rows;
         let mut owned = Vec::new();
         for b in batches.into_iter().flat_map(|b| {
             let rows = b.num_rows();
             (0..rows.max(1))
-                .step_by(Self::PUT_ROWS)
-                .map(move |start| b.slice(start, (rows - start).min(Self::PUT_ROWS)))
+                .step_by(put_rows)
+                .map(move |start| b.slice(start, (rows - start).min(put_rows)))
                 .collect::<Vec<_>>()
         }) {
             if !same_fields(b.schema().as_ref(), &self.config.schema)

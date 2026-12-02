@@ -295,3 +295,129 @@ async fn returned_query_batches_keep_their_memory_reservation_until_dropped() {
     table.close().await.unwrap();
     cache.backend.close().await.unwrap();
 }
+
+async fn keyed_table(dir: &Path) -> (Table, Arc<Schema>) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Utf8, true),
+    ]));
+    let config = TableConfig::new(
+        "tiers",
+        format!("file://{}/tiers", dir.display()),
+        schema.clone(),
+        vec!["id".into()],
+    )
+    .unwrap();
+    let table = Table::open(
+        config,
+        LanceStorageOptions::default(),
+        LanceDurability::ObjectStore,
+    )
+    .await
+    .unwrap();
+    (table, schema)
+}
+
+async fn flush_rows(table: &mut Table, schema: &Arc<Schema>, ids: std::ops::Range<i64>, v: &str) {
+    let values: Vec<String> = ids.clone().map(|_| v.to_string()).collect();
+    table
+        .append(vec![
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ids.collect::<Vec<_>>())),
+                    Arc::new(StringArray::from(values)),
+                ],
+            )
+            .unwrap(),
+        ])
+        .await
+        .unwrap();
+    table.checkpoint().await.unwrap();
+}
+
+#[tokio::test]
+async fn tiered_compaction_merges_small_generations_and_leaves_a_large_one() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut table, schema) = keyed_table(d.path()).await;
+    // One large generation, then two small ones; the second small one
+    // rewrites a key the large one holds.
+    flush_rows(&mut table, &schema, 0..64, "old").await;
+    flush_rows(&mut table, &schema, 64..68, "new").await;
+    flush_rows(&mut table, &schema, 0..4, "new").await;
+    let before = table.lsm_stats().await.unwrap().sstables;
+    assert_eq!(before.len(), 3);
+    let large = before.iter().find(|s| s.rows == 64).unwrap().path.clone();
+
+    let compactor = table.compactor().unwrap();
+    let result = compactor
+        .compact_tier(2)
+        .await
+        .unwrap()
+        .expect("two small generations form a tier");
+    assert_eq!(result.merged.len(), 2, "only the small generations merge");
+    assert_eq!(result.rows, 8);
+    assert!(result.merged.iter().all(|s| s.path != large));
+
+    let after = table.lsm_stats().await.unwrap().sstables;
+    assert_eq!(after.len(), 2);
+    assert!(
+        after.iter().any(|s| s.path == large),
+        "the large generation is not rewritten"
+    );
+    // A lone pair of unequal tiers is not a tier: nothing more to do.
+    assert!(compactor.compact_tier(2).await.unwrap().is_none());
+
+    let batches = table.scan(None, 1000).await.unwrap();
+    let mut rows: Vec<(i64, String)> = Vec::new();
+    for b in batches.iter() {
+        let ids = b
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let vs = b
+            .column_by_name("v")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for i in 0..b.num_rows() {
+            rows.push((ids.value(i), vs.value(i).to_string()));
+        }
+    }
+    rows.sort();
+    assert_eq!(rows.len(), 68, "every key once");
+    for (id, v) in &rows {
+        let expected = if *id < 4 || *id >= 64 { "new" } else { "old" };
+        assert_eq!(v, expected, "id {id} reads its newest version");
+    }
+
+    // Merging everything still folds the rest into one generation.
+    let all = compactor
+        .compact(2)
+        .await
+        .unwrap()
+        .expect("two generations merge");
+    assert_eq!(all.rows, 68);
+    assert_eq!(table.lsm_stats().await.unwrap().sstables.len(), 1);
+}
+
+#[test]
+fn a_primary_key_lance_cannot_hash_is_refused_at_create() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "at",
+        DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())),
+        false,
+    )]));
+    let Err(error) = TableConfig::new("t", "file:///tmp/never", schema, vec!["at".into()]) else {
+        panic!("a timestamp key is refused");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("must be an integer, boolean, string or binary"),
+        "{error}"
+    );
+}

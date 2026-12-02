@@ -53,9 +53,22 @@ node refuses to start when that file exists and cannot be read.
 | `WALLEYE_DIR` | `./walleye-cache` | Where the NVMe cache lives. |
 | `WALLEYE_RAM_GB` | `1` | Memory for the whole process, not just the cache. |
 | `WALLEYE_NVME_GB` | `8` | Disk for the cache and the replication log together. |
+| `WALLEYE_MEMTABLE_MB` | `16` | Memtable size for a table without a vector or text index. |
 
-Both are whole-machine numbers. See [budgets](budgets.md) for what the node
-holds back from them.
+The first three are whole-machine numbers. See [budgets](budgets.md) for what
+the node holds back from them.
+
+`WALLEYE_MEMTABLE_MB` decides how many rows a table takes in before it writes
+them out as a generation. The default suits small, steady writes. A bulk load
+wants 128 to 512: each flush and each merge then handles far more rows, and a
+table holds up to twice this in memory while one memtable flushes behind the
+next. Tables with a vector or text index keep 16 MB memtables either way,
+because their in-memory indexes grow with the memtable.
+
+Generations are merged in tiers in the background: eight of about the same
+size become one, so a row is rewritten a few times over its life, not on every
+merge. A generation above 128 million rows is never merged again.
+`compact_lsm` on a table still merges every generation into one.
 
 ## Cluster
 

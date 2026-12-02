@@ -77,6 +77,12 @@ pub struct CompactionResult {
     pub rows: usize,
 }
 
+/// The most rows one compaction writes. A generation that would need a
+/// larger merge to reach the next tier is left as it is. The bound is on the
+/// merge's key index and bloom filter, which are held in memory while the rows
+/// stream through; at this size they are a few gigabytes.
+pub const MAX_COMPACTION_ROWS: u64 = 128_000_000;
+
 /// Merges SSTable generations without holding the shard writer. Cloned out
 /// of [`super::super::write::ShardWriter::compactor`].
 #[derive(Clone)]
@@ -101,6 +107,24 @@ impl Compactor {
                 &self.pk_columns,
                 &self.index_configs,
                 min_sstables,
+                None,
+            )
+            .await
+    }
+
+    /// Merge one tier of generations: the newest run of `fanout` or more
+    /// generations of about the same size, leaving larger, older ones as they
+    /// are. This is the compaction to run as a table grows; see
+    /// `MemTableFlusher::select_tier`. Returns `None` when no tier is full.
+    pub async fn compact_tier(&self, fanout: usize) -> Result<Option<CompactionResult>> {
+        self.flusher
+            .compact(
+                self.epoch,
+                &self.logical_schema,
+                &self.pk_columns,
+                &self.index_configs,
+                fanout.max(2),
+                Some(fanout.max(2)),
             )
             .await
     }
@@ -1242,13 +1266,14 @@ impl MemTableFlusher {
         pk_columns: &[String],
         index_configs: &[MemIndexConfig],
         min_sstables: usize,
+        tier_fanout: Option<usize>,
     ) -> Result<Option<CompactionResult>> {
         use crate::dataset::WriteParams;
         use crate::dataset::mem_wal::TOMBSTONE;
         use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
         use crate::index::DatasetIndexExt;
         use crate::index::vector::VectorIndexParams;
-        use arrow_array::{BooleanArray, RecordBatchIterator};
+        use arrow_array::BooleanArray;
         use futures::TryStreamExt;
         use lance_core::utils::bloomfilter::sbbf::Sbbf;
         use lance_index::vector::{ivf::IvfBuildParams, sq::builder::SQBuildParams};
@@ -1261,9 +1286,38 @@ impl MemTableFlusher {
         if manifest.sstables.is_empty() || manifest.sstables.len() < min_sstables.max(1) {
             return Ok(None);
         }
-        let mut merged = manifest.sstables.clone();
-        merged.sort_by_key(|s| s.generation);
+        let mut all = manifest.sstables.clone();
+        all.sort_by_key(|s| s.generation);
+        let mut merged = match tier_fanout {
+            None => all.clone(),
+            Some(fanout) => match self.select_tier(&all, fanout).await? {
+                Some(run) => run,
+                None => return Ok(None),
+            },
+        };
+        // A merge drops delete markers, because the scan below reads only
+        // live rows. That is right when nothing older than the merged run
+        // exists, and wrong otherwise: an older generation's copy of a deleted
+        // key would come back. A run that leaves older generations behind
+        // and holds a marker is widened to everything below its newest member.
+        if merged.first().map(|s| s.generation) != all.first().map(|s| s.generation)
+            && self.holds_tombstones(&merged).await?
+        {
+            let newest = merged.last().map(|s| s.generation).unwrap_or(0);
+            merged = all
+                .iter()
+                .filter(|s| s.generation <= newest)
+                .cloned()
+                .collect();
+        }
         let generation = merged.last().map(|s| s.generation).unwrap_or(0);
+        let input_rows: u64 = {
+            let mut total = 0;
+            for s in &merged {
+                total += self.generation_rows(s).await?;
+            }
+            total
+        };
 
         // Newest-per-key rows across the merged generations only.
         let snapshot = merged.iter().fold(
@@ -1290,13 +1344,6 @@ impl MemTableFlusher {
         if let Some(session) = &self.session {
             scanner = scanner.with_session(session.clone());
         }
-        let batches: Vec<RecordBatch> = scanner
-            .try_into_stream()
-            .await?
-            .try_collect()
-            .await
-            .map_err(|e| Error::io(format!("compaction scan failed: {e}")))?;
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
 
         // Storage layout matches a flushed generation: tombstone column,
         // relaxed nullability. Take it from the newest merged generation.
@@ -1308,42 +1355,118 @@ impl MemTableFlusher {
         );
         let storage_schema: Arc<arrow_schema::Schema> =
             Arc::new(self.open_generation(&template_uri).await?.schema().into());
-        let mut out = Vec::with_capacity(batches.len());
-        for batch in &batches {
-            let mut cols = Vec::with_capacity(storage_schema.fields().len());
-            for field in storage_schema.fields() {
-                if field.name() == TOMBSTONE {
-                    cols.push(Arc::new(BooleanArray::from(vec![false; batch.num_rows()]))
-                        as Arc<dyn arrow_array::Array>);
-                } else {
-                    let idx = batch.schema().index_of(field.name()).map_err(|_| {
-                        Error::io(format!(
-                            "compaction output is missing column {}",
-                            field.name()
-                        ))
+
+        // The rows stream from the scan to the new generation without being
+        // held, so a merge's memory is its key index and bloom filter, not
+        // its rows. Both are built from each batch as it passes, in the order
+        // the writer stores the rows, which is what the key index's row
+        // offsets refer to.
+        struct Keys {
+            registry: super::super::index::IndexStore,
+            bloom: Sbbf,
+            offset: u64,
+            rows: usize,
+        }
+        let pk_indices = pk_columns
+            .iter()
+            .map(|c| storage_schema.index_of(c))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let keys = {
+            let registry = super::super::index::IndexStore::new();
+            Arc::new(std::sync::Mutex::new(Keys {
+                registry,
+                bloom: Sbbf::with_ndv_fpp(input_rows.max(8192), 0.00057)
+                    .map_err(|e| Error::io(format!("bloom filter: {e:?}")))?,
+                offset: 0,
+                rows: 0,
+            }))
+        };
+        let pk_field_ids = {
+            let template = self.open_generation(&template_uri).await?;
+            let lance_schema = template.schema();
+            pk_columns
+                .iter()
+                .map(|c| {
+                    lance_schema
+                        .field(c)
+                        .map(|f| (c.clone(), f.id))
+                        .ok_or_else(|| Error::io(format!("primary key {c} missing")))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        if !pk_columns.is_empty() {
+            keys.lock()
+                .map_err(|_| Error::io("compaction key index poisoned"))?
+                .registry
+                .enable_pk_index(&pk_field_ids);
+        }
+        let conform_schema = storage_schema.clone();
+        let sink = keys.clone();
+        let has_pk = !pk_columns.is_empty();
+        let rows_stream = scanner
+            .try_into_stream()
+            .await?
+            .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))
+            .and_then(move |batch| {
+                let schema = conform_schema.clone();
+                let sink = sink.clone();
+                let pk_indices = pk_indices.clone();
+                async move {
+                    let mut cols = Vec::with_capacity(schema.fields().len());
+                    for field in schema.fields() {
+                        if field.name() == TOMBSTONE {
+                            cols.push(Arc::new(BooleanArray::from(vec![false; batch.num_rows()]))
+                                as Arc<dyn arrow_array::Array>);
+                        } else {
+                            let idx = batch.schema().index_of(field.name()).map_err(|_| {
+                                datafusion::error::DataFusionError::Execution(format!(
+                                    "compaction output is missing column {}",
+                                    field.name()
+                                ))
+                            })?;
+                            cols.push(batch.column(idx).clone());
+                        }
+                    }
+                    let out = RecordBatch::try_new(schema, cols)?;
+                    let mut keys = sink.lock().map_err(|_| {
+                        datafusion::error::DataFusionError::Execution(
+                            "compaction key index poisoned".into(),
+                        )
                     })?;
-                    cols.push(batch.column(idx).clone());
+                    if has_pk {
+                        let offset = keys.offset;
+                        keys.registry.insert(&out, offset).map_err(|e| {
+                            datafusion::error::DataFusionError::External(Box::new(e))
+                        })?;
+                        for row in 0..out.num_rows() {
+                            keys.bloom
+                                .insert_hash(compute_pk_hash(&out, &pk_indices, row));
+                        }
+                    }
+                    keys.offset += out.num_rows() as u64;
+                    keys.rows += out.num_rows();
+                    Ok(out)
                 }
-            }
-            out.push(RecordBatch::try_new(storage_schema.clone(), cols)?);
-        }
-        if out.is_empty() {
-            out.push(RecordBatch::new_empty(storage_schema.clone()));
-        }
+            });
+        let rows_stream: datafusion::physical_plan::SendableRecordBatchStream = Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                storage_schema.clone(),
+                rows_stream,
+            ),
+        );
 
         let random_hash = generate_random_hash();
         let gen_folder_name = format!("{}_gen_{}", random_hash, generation);
         let gen_path = sstable_path(&self.base_path, &self.shard_id, &random_hash, generation);
         info!(
-            "Compacting {} generations of shard {} into {} ({} rows)",
+            "Compacting {} of {} generations of shard {} into {} ({} input rows)",
             merged.len(),
+            all.len(),
             self.shard_id,
             gen_path,
-            rows
+            input_rows
         );
         let uri = self.path_to_uri(&gen_path);
-        let reader =
-            RecordBatchIterator::new(out.clone().into_iter().map(Ok), storage_schema.clone());
         let write_params = WriteParams {
             max_rows_per_file: usize::MAX,
             data_storage_version: Some(self.base_storage_version().await?.to_selector()),
@@ -1351,8 +1474,24 @@ impl MemTableFlusher {
             session: self.session.clone(),
             ..Default::default()
         };
-        Dataset::write(reader, &uri, Some(write_params)).await?;
+        crate::dataset::write::InsertBuilder::new(uri.as_str())
+            .with_params(&write_params)
+            .execute_stream(rows_stream)
+            .await?;
         let mut dataset = self.open_generation(&uri).await?;
+        let (rows, registry, bloom) = {
+            let mut keys = keys
+                .lock()
+                .map_err(|_| Error::io("compaction key index poisoned"))?;
+            let registry =
+                std::mem::replace(&mut keys.registry, super::super::index::IndexStore::new());
+            let bloom = std::mem::replace(
+                &mut keys.bloom,
+                Sbbf::with_ndv_fpp(8192, 0.00057)
+                    .map_err(|e| Error::io(format!("bloom filter: {e:?}")))?,
+            );
+            (keys.rows, registry, bloom)
+        };
 
         if rows > 0 {
             for config in index_configs {
@@ -1390,37 +1529,8 @@ impl MemTableFlusher {
                 }
             }
 
-            if !pk_columns.is_empty() {
-                let lance_schema = dataset.schema();
-                let pk_fields = pk_columns
-                    .iter()
-                    .map(|c| {
-                        lance_schema
-                            .field(c)
-                            .map(|f| (c.clone(), f.id))
-                            .ok_or_else(|| Error::io(format!("primary key {c} missing")))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let mut registry = super::super::index::IndexStore::new();
-                registry.enable_pk_index(&pk_fields);
-                let mut offset = 0u64;
-                for batch in &out {
-                    registry.insert(batch, offset)?;
-                    offset += batch.num_rows() as u64;
-                }
+            if has_pk {
                 self.create_pk_index(&gen_path, Some(&registry)).await?;
-
-                let pk_indices = pk_columns
-                    .iter()
-                    .map(|c| storage_schema.index_of(c))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let mut bloom = Sbbf::with_ndv_fpp((rows as u64).max(8192), 0.00057)
-                    .map_err(|e| Error::io(format!("bloom filter: {e:?}")))?;
-                for batch in &out {
-                    for row in 0..batch.num_rows() {
-                        bloom.insert_hash(compute_pk_hash(batch, &pk_indices, row));
-                    }
-                }
                 self.write_bloom_filter(&gen_path.clone().join("bloom_filter.bin"), &bloom)
                     .await?;
             }
@@ -1461,6 +1571,110 @@ impl MemTableFlusher {
             output,
             rows,
         }))
+    }
+
+    /// Rows in one flushed generation. Generations never change once
+    /// written, and the session caches their manifests, so this is a cached
+    /// read after the first.
+    async fn generation_rows(&self, sstable: &SsTable) -> Result<u64> {
+        let uri = format!(
+            "{}/_mem_wal/{}/{}",
+            self.base_uri.trim_end_matches('/'),
+            self.shard_id,
+            sstable.path
+        );
+        Ok(self.open_generation(&uri).await?.count_rows(None).await? as u64)
+    }
+
+    /// Whether any of `sstables` holds a delete marker.
+    async fn holds_tombstones(&self, sstables: &[SsTable]) -> Result<bool> {
+        use crate::dataset::mem_wal::TOMBSTONE;
+        for sstable in sstables {
+            let uri = format!(
+                "{}/_mem_wal/{}/{}",
+                self.base_uri.trim_end_matches('/'),
+                self.shard_id,
+                sstable.path
+            );
+            let dataset = self.open_generation(&uri).await?;
+            if dataset.schema().field(TOMBSTONE).is_none() {
+                continue;
+            }
+            if dataset
+                .count_rows(Some(format!("{TOMBSTONE} = true")))
+                .await?
+                > 0
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The generations one compaction should merge, oldest first, or `None`
+    /// when no tier is full.
+    ///
+    /// Generations are sized in tiers that grow by `fanout`: a generation of
+    /// `r` rows sits in tier `floor(log_fanout(r))`. The candidates for tier
+    /// `t` are the newest generations, back to the first one above tier `t`,
+    /// so a run is always contiguous and always ends at the newest
+    /// generation, and a small generation (a memtable that rotated on age)
+    /// is merged along with the larger ones around it rather than splitting
+    /// them. The lowest tier with at least `fanout` generations of its own
+    /// size among its candidates is merged.
+    ///
+    /// Merging only a tier, rather than everything, is what keeps compaction
+    /// from rewriting the whole table each time: a row is rewritten once per
+    /// tier it passes through, a handful of times over its life, instead of
+    /// once per compaction. A generation whose tier could not merge without
+    /// exceeding [`MAX_COMPACTION_ROWS`] is finished and is never merged
+    /// again; reads fan out over those, a few per billion rows.
+    async fn select_tier(&self, all: &[SsTable], fanout: usize) -> Result<Option<Vec<SsTable>>> {
+        let mut rows = Vec::with_capacity(all.len());
+        for sstable in all {
+            rows.push(self.generation_rows(sstable).await?);
+        }
+        let fanout_f = (fanout.max(2)) as f64;
+        let tier = |r: u64| -> u32 { ((r.max(1) as f64).ln() / fanout_f.ln()).floor() as u32 };
+        let finished = |r: u64| r.saturating_mul(fanout as u64) > MAX_COMPACTION_ROWS;
+        let top = rows.iter().map(|&r| tier(r)).max().unwrap_or(0);
+        for t in 0..=top {
+            // Newest generations back to the first one above tier `t`.
+            let mut start = all.len();
+            while start > 0 && tier(rows[start - 1]) <= t && !finished(rows[start - 1]) {
+                start -= 1;
+            }
+            let run = &all[start..];
+            // A tier is full when `fanout` of its own generations are in the
+            // run; smaller ones ride along. Counting the smaller ones too
+            // would rewrite a large generation every time a few flushes
+            // landed after it. Far more stragglers than that, spread over
+            // tiers that never fill, are merged anyway so reads stay narrow.
+            let own = rows[start..].iter().filter(|&&r| tier(r) == t).count();
+            if own < fanout && run.len() < fanout * 4 {
+                continue;
+            }
+            let total: u64 = rows[start..].iter().sum();
+            if total > MAX_COMPACTION_ROWS {
+                // Too large to merge whole: take the newest members that fit,
+                // which keeps the run contiguous and ending at the newest.
+                let mut take = 0;
+                let mut sum = 0u64;
+                for &r in rows[start..].iter().rev() {
+                    if sum + r > MAX_COMPACTION_ROWS {
+                        break;
+                    }
+                    sum += r;
+                    take += 1;
+                }
+                if take < 2 {
+                    continue;
+                }
+                return Ok(Some(all[all.len() - take..].to_vec()));
+            }
+            return Ok(Some(run.to_vec()));
+        }
+        Ok(None)
     }
 
     pub(crate) async fn delete_generations(&self, sstables: &[SsTable]) -> Result<()> {

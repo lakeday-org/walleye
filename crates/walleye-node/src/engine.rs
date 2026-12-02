@@ -100,6 +100,21 @@ impl std::fmt::Display for TableExists {
 }
 impl std::error::Error for TableExists {}
 
+/// A table whose drop is still deleting its objects. Its name is free again
+/// once the drop finishes, so the caller should retry, not give up.
+#[derive(Debug)]
+pub struct TableDropping(pub String);
+impl std::fmt::Display for TableDropping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "table {} is being dropped; retry once the drop has finished",
+            self.0
+        )
+    }
+}
+impl std::error::Error for TableDropping {}
+
 /// Catalog requests are small, but they are still remote object-store
 /// operations. Emit bounded stage markers so a process killed by its startup
 /// watchdog leaves evidence of the operation that was waiting. Do not include
@@ -327,7 +342,8 @@ impl StreamDefinition {
                 self.primary_key.clone(),
             )?
             .with_vector_indexes(self.vector_indexes.clone())?
-            .with_text_indexes(self.text_indexes.clone())?);
+            .with_text_indexes(self.text_indexes.clone())?
+            .with_memtable_bytes(memtable_bytes()));
         }
         let mut seen = std::collections::HashSet::new();
         let fields = self
@@ -374,8 +390,26 @@ impl StreamDefinition {
             self.primary_key.clone(),
         )?
         .with_vector_indexes(self.vector_indexes.clone())?
-        .with_text_indexes(self.text_indexes.clone())?)
+        .with_text_indexes(self.text_indexes.clone())?
+        .with_memtable_bytes(memtable_bytes()))
     }
+}
+/// Memtable size for tables without an in-memory index, from
+/// `WALLEYE_MEMTABLE_MB`. The default is the size every table used to have,
+/// [`Table::MEMTABLE_BYTES`]; a node that bulk loads large tables raises it so
+/// each flush writes one large generation instead of many small ones. Every
+/// open table holds three times this much of the memory budget (the active
+/// memtable and twice that waiting to flush), so it is a trade between write
+/// throughput and how many such tables stay open at once.
+pub fn memtable_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("WALLEYE_MEMTABLE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(walleye_lance::Table::MEMTABLE_BYTES, |mb| mb * 1024 * 1024)
+            .max(walleye_lance::Table::MEMTABLE_BYTES)
+    })
 }
 struct Stream {
     definition: StreamDefinition,
@@ -424,8 +458,9 @@ impl Stream {
     /// graph at the memtable's row capacity. Not the vectors: those are in the
     /// memtable already.
     fn memory_footprint(&self) -> usize {
-        const MEMTABLE_BYTES: usize = 16 * 1024 * 1024 + 32 * 1024 * 1024;
-        const MEMTABLE_ROWS: usize = 100_000;
+        let limits = self.config.memtable_limits();
+        let memtable_bytes = limits.bytes + limits.unflushed_bytes;
+        const MEMTABLE_ROWS: usize = walleye_lance::Table::MEMTABLE_ROWS;
         /// A graph node's neighbour lists and the store's row lookup, per row
         /// of capacity: 50 MiB measured over 100,000 rows, rounded up to cover
         /// the widest full memtable measured.
@@ -448,7 +483,7 @@ impl Stream {
                 _ => 0,
             })
             .sum();
-        MEMTABLE_BYTES + vectors
+        memtable_bytes + vectors
     }
     /// Drop a writer Lance has fenced, so the next use opens a fresh one that
     /// claims the next epoch and replays the WAL. A fenced writer is a dead
@@ -1476,6 +1511,13 @@ impl Engine {
         if *closed {
             return Err("engine is closed".into());
         }
+        // A drop deletes the definition and then every data object. A create
+        // that wrote its definition in between would be deleted with the old
+        // data, or survive as a definition no stream was registered for: one
+        // that create calls "already exists" and everything else "not found".
+        if self.dropping.lock().await.contains(&definition.name) {
+            return Err(Box::new(TableDropping(definition.name.clone())));
+        }
         let path = self
             .catalog_path
             .clone()
@@ -1557,7 +1599,16 @@ impl Engine {
             }
         }
         let name = definition.name.clone();
-        self.register(definition).await?;
+        if let Err(error) = self.register(definition).await {
+            // A drop that began after the check above refuses the stream; the
+            // definition just written is this call's own, so take it back
+            // rather than leave it for no stream.
+            if self.dropping.lock().await.contains(&name) {
+                let _ = self.catalog.inner.delete(&path).await;
+                return Err(Box::new(TableDropping(name)));
+            }
+            return Err(error);
+        }
         let stream = self.stream(&name).await?;
         drop(stream.table().await?);
         Ok(())
@@ -1807,7 +1858,13 @@ impl Engine {
         let stream = stream.clone();
         let query_timeout = self.cache.storage.query_timeout();
         tokio::spawn(async move {
-            let outcome = compact_stream(&stream, COMPACT_MIN_SSTABLES, query_timeout, false).await;
+            let outcome = compact_stream(
+                &stream,
+                Merge::Tier(COMPACT_MIN_SSTABLES),
+                query_timeout,
+                false,
+            )
+            .await;
             *stream.last_compaction.lock().await = Some(Instant::now());
             stream.compacting.store(false, Ordering::Release);
             if let Err(error) = outcome {
@@ -1868,7 +1925,13 @@ impl Engine {
     /// Merge flushed generations now. Returns what was merged, if anything.
     pub async fn compact(&self, name: &str) -> Result<Option<CompactionResult>, Error> {
         let stream = self.stream(name).await?;
-        compact_stream(&stream, 2, self.cache.storage.query_timeout(), false).await
+        compact_stream(
+            &stream,
+            Merge::All(2),
+            self.cache.storage.query_timeout(),
+            false,
+        )
+        .await
     }
     /// Flush the memtable into a new generation. Only freezing it holds the
     /// writer; appends go on while the flush runs. An upgrade asks for this
@@ -2058,12 +2121,18 @@ impl Engine {
         }
         let prefix = self.data_path.clone().join(name);
         let objects: Vec<_> = self.catalog.inner.list(Some(&prefix)).try_collect().await?;
-        for object in objects {
-            match self.catalog.inner.delete(&object.location).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        // One at a time, a table of a few thousand objects took minutes on a
+        // remote store, long enough for a client to give up on the drop.
+        futures::stream::iter(objects)
+            .map(|object| async move {
+                match self.catalog.inner.delete(&object.location).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            })
+            .buffer_unordered(64)
+            .try_collect::<Vec<()>>()
+            .await?;
         Ok(())
     }
     /// Set the vector index for a column: the spec is stored in the catalog and
@@ -2116,7 +2185,13 @@ impl Engine {
         drop(stream.table().await?);
         // Rewrite every flushed generation with the new index before
         // returning, so no query sees an index built with the old metric.
-        compact_stream(&stream, 1, self.cache.storage.query_timeout(), true).await?;
+        compact_stream(
+            &stream,
+            Merge::All(1),
+            self.cache.storage.query_timeout(),
+            true,
+        )
+        .await?;
         Ok(())
     }
     /// Set the full-text index for a column. As with a vector index the spec
@@ -2157,7 +2232,13 @@ impl Engine {
             self.register(definition).await?
         };
         drop(stream.table().await?);
-        compact_stream(&stream, 1, self.cache.storage.query_timeout(), true).await?;
+        compact_stream(
+            &stream,
+            Merge::All(1),
+            self.cache.storage.query_timeout(),
+            true,
+        )
+        .await?;
         Ok(())
     }
     pub async fn text_indexes(&self, name: &str) -> Result<Vec<TextIndexSpec>, Error> {
@@ -2432,9 +2513,21 @@ async fn close_writer(stream: &Stream) {
 /// background sweep defers and tries again later; a caller that is rewriting
 /// generations to match a new index must fail instead, because returning
 /// success would leave queries on the old index.
+/// Which flushed generations a compaction merges.
+#[derive(Clone, Copy, Debug)]
+enum Merge {
+    /// Every generation, once at least this many exist. An explicit request,
+    /// or an index rewrite that must reach every flushed row.
+    All(usize),
+    /// The newest full tier of generations of about the same size, with this
+    /// fanout. What a growing table runs in the background, so that a merge
+    /// never rewrites the large generations it already produced.
+    Tier(usize),
+}
+
 async fn compact_stream(
     stream: &Arc<Stream>,
-    min_sstables: usize,
+    merge: Merge,
     query_timeout: std::time::Duration,
     required: bool,
 ) -> Result<Option<CompactionResult>, Error> {
@@ -2445,8 +2538,15 @@ async fn compact_stream(
     let Some(compactor) = compactor else {
         return Ok(None);
     };
-    // Merged rows plus the rebuilt vector index pass through memory once.
+    // A merge streams its rows to the new generation, so what it holds is
+    // the key index and bloom filter over the rows it writes, plus the
+    // vectors a rebuilt vector index reads. A tier never writes more than
+    // MAX_COMPACTION_ROWS; merging everything writes every row.
     let rows: usize = stats.sstables.iter().map(|s| s.rows as usize).sum();
+    let rows = match merge {
+        Merge::All(_) => rows,
+        Merge::Tier(_) => rows.min(walleye_lance::MAX_COMPACTION_ROWS as usize),
+    };
     let row_bytes: usize = stream
         .config
         .schema
@@ -2454,11 +2554,16 @@ async fn compact_stream(
         .iter()
         .map(|f| match f.data_type() {
             DataType::FixedSizeList(_, dim) => *dim as usize * 4 * 2,
-            DataType::Utf8 => 64,
-            _ => 8,
+            DataType::Utf8 | DataType::LargeUtf8
+                if stream.config.primary_keys.contains(f.name()) =>
+            {
+                64
+            }
+            _ if stream.config.primary_keys.contains(f.name()) => 8,
+            _ => 0,
         })
         .sum::<usize>()
-        + 64;
+        + 48;
     let _lease = match stream.resources.reserve_memory(
         &format!("compaction of {}", stream.definition.name),
         rows * row_bytes,
@@ -2476,7 +2581,11 @@ async fn compact_stream(
         }
     };
     let started = Instant::now();
-    let Some(result) = compactor.compact(min_sstables).await? else {
+    let result = match merge {
+        Merge::All(min_sstables) => compactor.compact(min_sstables).await?,
+        Merge::Tier(fanout) => compactor.compact_tier(fanout).await?,
+    };
+    let Some(result) = result else {
         return Ok(None);
     };
     eprintln!(

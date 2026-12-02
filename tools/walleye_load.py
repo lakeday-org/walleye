@@ -3,7 +3,7 @@
 Nothing here knows about any one source. A caller describes a table once, with
 an Arrow schema and the column that identifies a row, and hands over plain
 dicts. They are converted to that schema, cut into inserts that stay under the
-node's request body limit, and sent through the stock LanceDB client.
+node's insert size limit, and sent through the stock LanceDB client.
 
 Because the key column is marked as the table's primary key, sending the same
 row twice stores it once. A load can therefore be interrupted and rerun from
@@ -27,9 +27,9 @@ import lancedb
 import pyarrow as pa
 
 PK_METADATA_KEY = b"lance-schema:unenforced-primary-key"
-# The node refuses bodies over 8 MiB. Arrow IPC adds framing on top of the
-# buffers, so stay well under it.
-MAX_INSERT_BYTES = 4 * 1024 * 1024
+# The node accepts inserts up to 512 MiB. Larger inserts mean fewer round
+# trips and fewer durable log writes; 64 MiB keeps each one quick to retry.
+MAX_INSERT_BYTES = int(os.environ.get("WALLEYE_INSERT_MB", "64")) * 1024 * 1024
 MAX_ATTEMPTS = 6
 
 
