@@ -1745,9 +1745,16 @@ fn serialize_appender_batches(batches: &[RecordBatch], writer_epoch: u64) -> Res
         schema.fields().to_vec(),
         metadata,
     ));
+    // WAL entries are written once per put and read only on replay, so they
+    // are compressed: a bulk load is bound by how fast entries reach object
+    // storage, and columnar rows shrink several times under zstd. Readers
+    // decompress transparently, so uncompressed entries still replay.
+    let options = arrow_ipc::writer::IpcWriteOptions::default()
+        .try_with_compression(Some(arrow_ipc::CompressionType::ZSTD))
+        .map_err(|e| Error::io(format!("failed to enable WAL compression: {}", e)))?;
     let mut buffer = Vec::new();
     {
-        let mut writer = StreamWriter::try_new(&mut buffer, &ipc_schema)
+        let mut writer = StreamWriter::try_new_with_options(&mut buffer, &ipc_schema, options)
             .map_err(|e| Error::io(format!("failed to create Arrow IPC stream writer: {}", e)))?;
         for batch in batches {
             writer.write(batch).map_err(|e| {

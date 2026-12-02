@@ -453,3 +453,174 @@ async fn concurrent_appends_share_the_writer_and_every_row_lands_once() {
         .sum();
     assert_eq!(rows, 1600);
 }
+
+/// Trades-like rows: repetitive symbols and chain ids, as a tape is.
+fn trade_rows(schema: &Arc<Schema>, n: i64) -> RecordBatch {
+    let ids: Vec<i64> = (0..n).collect();
+    let chains: Vec<String> = (0..n)
+        .map(|i| format!("SPY240119C00{:03}000", 400 + i % 60))
+        .collect();
+    RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(chains)),
+        ],
+    )
+    .unwrap()
+}
+
+async fn flushed_size(dir: &Path, schema: Arc<Schema>) -> u64 {
+    let config = TableConfig::new(
+        "sized",
+        format!("file://{}/sized", dir.display()),
+        schema.clone(),
+        vec!["id".into()],
+    )
+    .unwrap();
+    let mut table = Table::open(
+        config,
+        LanceStorageOptions::default(),
+        LanceDurability::ObjectStore,
+    )
+    .await
+    .unwrap();
+    table
+        .append(vec![trade_rows(&schema, 200_000)])
+        .await
+        .unwrap();
+    table.checkpoint().await.unwrap();
+    let generation = table.lsm_stats().await.unwrap().sstables[0].path.clone();
+    table.close().await.unwrap();
+    let mut found = 0;
+    for entry in walk(&dir.join("sized")) {
+        if entry.to_string_lossy().contains(&generation)
+            && entry.extension().is_some_and(|e| e == "lance")
+            && entry.to_string_lossy().contains("/data/")
+        {
+            found += std::fs::metadata(&entry).unwrap().len();
+        }
+    }
+    assert!(found > 0, "generation data files exist");
+    found
+}
+
+fn walk(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn generations_are_compressed_unless_a_column_says_otherwise() {
+    let chain = |compression: Option<&str>| {
+        let field = Field::new("chain", DataType::Utf8, true);
+        match compression {
+            Some(c) => field
+                .with_metadata([("lance-encoding:compression".to_string(), c.to_string())].into()),
+            None => field,
+        }
+    };
+    let id = Field::new("id", DataType::Int64, false);
+    let plain = tempfile::tempdir().unwrap();
+    let packed = tempfile::tempdir().unwrap();
+    let uncompressed = flushed_size(
+        plain.path(),
+        Arc::new(Schema::new(vec![
+            id.clone().with_metadata(
+                [("lance-encoding:compression".to_string(), "none".to_string())].into(),
+            ),
+            chain(Some("none")),
+        ])),
+    )
+    .await;
+    let compressed =
+        flushed_size(packed.path(), Arc::new(Schema::new(vec![id, chain(None)]))).await;
+    assert!(
+        compressed * 2 < uncompressed,
+        "compressed {compressed} bytes vs uncompressed {uncompressed}"
+    );
+}
+
+/// A table written before columns were compressed by default reopens under
+/// the new default, takes new rows, merges old and new generations, and reads
+/// every row back.
+#[tokio::test]
+async fn a_table_from_before_compression_reads_and_merges_under_it() {
+    let d = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("chain", DataType::Utf8, true),
+    ]));
+    let uri = format!("file://{}/legacy", d.path().display());
+    let current =
+        TableConfig::new("legacy", uri.clone(), schema.clone(), vec!["id".into()]).unwrap();
+    // The same configuration as an older node built it: no compression key.
+    let mut legacy = current.clone();
+    legacy.schema = Arc::new(Schema::new_with_metadata(
+        current
+            .schema
+            .fields()
+            .iter()
+            .map(|f| {
+                let mut m = f.metadata().clone();
+                m.remove("lance-encoding:compression");
+                f.as_ref().clone().with_metadata(m)
+            })
+            .collect::<Vec<_>>(),
+        current.schema.metadata().clone(),
+    ));
+    let mut old = Table::open(
+        legacy,
+        LanceStorageOptions::default(),
+        LanceDurability::ObjectStore,
+    )
+    .await
+    .unwrap();
+    old.append(vec![trade_rows(&schema, 1000)]).await.unwrap();
+    old.checkpoint().await.unwrap();
+    old.close().await.unwrap();
+
+    let mut table = Table::open(
+        current,
+        LanceStorageOptions::default(),
+        LanceDurability::ObjectStore,
+    )
+    .await
+    .unwrap();
+    let newer = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from((500..1500).collect::<Vec<i64>>())),
+            Arc::new(StringArray::from(vec!["new"; 1000])),
+        ],
+    )
+    .unwrap();
+    table.append(vec![newer]).await.unwrap();
+    table.checkpoint().await.unwrap();
+    let count =
+        |batches: &walleye_lance::ScanResult| batches.iter().map(|b| b.num_rows()).sum::<usize>();
+    assert_eq!(count(&table.scan(None, 10_000).await.unwrap()), 1500);
+    let merged = table
+        .compactor()
+        .unwrap()
+        .compact(2)
+        .await
+        .unwrap()
+        .expect("two generations");
+    assert_eq!(merged.rows, 1500);
+    assert_eq!(
+        count(&table.scan(Some("chain = 'new'"), 10_000).await.unwrap()),
+        1000
+    );
+    assert_eq!(count(&table.scan(None, 10_000).await.unwrap()), 1500);
+}

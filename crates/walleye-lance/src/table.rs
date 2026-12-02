@@ -102,6 +102,10 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Field metadata naming the general-purpose compression Lance applies to a
+/// column's pages.
+const COMPRESSION_KEY: &str = "lance-encoding:compression";
+
 #[derive(Clone, Debug)]
 pub struct TableConfig {
     pub name: String,
@@ -186,13 +190,23 @@ impl TableConfig {
             .fields()
             .iter()
             .map(|f| {
-                let mut f = f.as_ref().clone();
+                let f = f.as_ref().clone();
+                let mut m = f.metadata().clone();
                 if primary_keys.contains(f.name()) {
-                    let mut m = f.metadata().clone();
                     m.insert("lance-schema:unenforced-primary-key".into(), "true".into());
-                    f = f.with_metadata(m);
                 }
-                f
+                // Columns are zstd-compressed in every generation unless the
+                // schema says otherwise. Lance alone compresses only large
+                // blocks, so a generation stored rows at about half their
+                // in-memory size; compressed, each flush and merge sends a
+                // fraction of that to object storage, and far more of a table
+                // fits in the cache. Vectors barely compress and are read
+                // whole by an index, so they are left as they are.
+                if !matches!(f.data_type(), arrow_schema::DataType::FixedSizeList(..)) {
+                    m.entry(COMPRESSION_KEY.into())
+                        .or_insert_with(|| "zstd".into());
+                }
+                f.with_metadata(m)
             })
             .collect::<Vec<_>>();
         let stream = format!("walleye/{name}");
