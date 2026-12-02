@@ -470,14 +470,15 @@ fn trade_rows(schema: &Arc<Schema>, n: i64) -> RecordBatch {
     .unwrap()
 }
 
-async fn flushed_size(dir: &Path, schema: Arc<Schema>) -> u64 {
+async fn flushed_size(dir: &Path, schema: Arc<Schema>, compression: Option<&str>) -> u64 {
     let config = TableConfig::new(
         "sized",
         format!("file://{}/sized", dir.display()),
         schema.clone(),
         vec!["id".into()],
     )
-    .unwrap();
+    .unwrap()
+    .with_column_compression(compression);
     let mut table = Table::open(
         config,
         LanceStorageOptions::default(),
@@ -521,7 +522,7 @@ fn walk(root: &Path) -> Vec<std::path::PathBuf> {
 }
 
 #[tokio::test]
-async fn generations_are_compressed_unless_a_column_says_otherwise() {
+async fn column_compression_applies_unless_a_column_says_otherwise() {
     let chain = |compression: Option<&str>| {
         let field = Field::new("chain", DataType::Utf8, true);
         match compression {
@@ -541,86 +542,17 @@ async fn generations_are_compressed_unless_a_column_says_otherwise() {
             ),
             chain(Some("none")),
         ])),
+        Some("zstd"),
     )
     .await;
-    let compressed =
-        flushed_size(packed.path(), Arc::new(Schema::new(vec![id, chain(None)]))).await;
+    let compressed = flushed_size(
+        packed.path(),
+        Arc::new(Schema::new(vec![id, chain(None)])),
+        Some("zstd"),
+    )
+    .await;
     assert!(
         compressed * 2 < uncompressed,
         "compressed {compressed} bytes vs uncompressed {uncompressed}"
     );
-}
-
-/// A table written before columns were compressed by default reopens under
-/// the new default, takes new rows, merges old and new generations, and reads
-/// every row back.
-#[tokio::test]
-async fn a_table_from_before_compression_reads_and_merges_under_it() {
-    let d = tempfile::tempdir().unwrap();
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("chain", DataType::Utf8, true),
-    ]));
-    let uri = format!("file://{}/legacy", d.path().display());
-    let current =
-        TableConfig::new("legacy", uri.clone(), schema.clone(), vec!["id".into()]).unwrap();
-    // The same configuration as an older node built it: no compression key.
-    let mut legacy = current.clone();
-    legacy.schema = Arc::new(Schema::new_with_metadata(
-        current
-            .schema
-            .fields()
-            .iter()
-            .map(|f| {
-                let mut m = f.metadata().clone();
-                m.remove("lance-encoding:compression");
-                f.as_ref().clone().with_metadata(m)
-            })
-            .collect::<Vec<_>>(),
-        current.schema.metadata().clone(),
-    ));
-    let mut old = Table::open(
-        legacy,
-        LanceStorageOptions::default(),
-        LanceDurability::ObjectStore,
-    )
-    .await
-    .unwrap();
-    old.append(vec![trade_rows(&schema, 1000)]).await.unwrap();
-    old.checkpoint().await.unwrap();
-    old.close().await.unwrap();
-
-    let mut table = Table::open(
-        current,
-        LanceStorageOptions::default(),
-        LanceDurability::ObjectStore,
-    )
-    .await
-    .unwrap();
-    let newer = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int64Array::from((500..1500).collect::<Vec<i64>>())),
-            Arc::new(StringArray::from(vec!["new"; 1000])),
-        ],
-    )
-    .unwrap();
-    table.append(vec![newer]).await.unwrap();
-    table.checkpoint().await.unwrap();
-    let count =
-        |batches: &walleye_lance::ScanResult| batches.iter().map(|b| b.num_rows()).sum::<usize>();
-    assert_eq!(count(&table.scan(None, 10_000).await.unwrap()), 1500);
-    let merged = table
-        .compactor()
-        .unwrap()
-        .compact(2)
-        .await
-        .unwrap()
-        .expect("two generations");
-    assert_eq!(merged.rows, 1500);
-    assert_eq!(
-        count(&table.scan(Some("chain = 'new'"), 10_000).await.unwrap()),
-        1000
-    );
-    assert_eq!(count(&table.scan(None, 10_000).await.unwrap()), 1500);
 }

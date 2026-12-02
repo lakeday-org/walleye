@@ -174,6 +174,7 @@ impl From<StreamRequest> for StreamDefinition {
             schema: None,
             vector_indexes: Vec::new(),
             text_indexes: Vec::new(),
+            compression: None,
         }
     }
 }
@@ -197,7 +198,16 @@ pub struct StreamDefinition {
     /// Full-text indexes maintained on the memtable and every generation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_indexes: Vec<TextIndexSpec>,
+    /// Compression every column but a vector gets in each generation, fixed
+    /// when the table is created. A table defined before compression was the
+    /// default has none and keeps none: its stored schema names no
+    /// compression, and a declared schema that differs from the stored one
+    /// fails every query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
 }
+/// What a table defined from now on is compressed with.
+pub const DEFAULT_COMPRESSION: &str = "zstd";
 /// Columns the node maintains and clients neither write nor see.
 pub fn hidden(column: &str) -> bool {
     column == HIDDEN_PK || column == HIDDEN_SEQ
@@ -300,6 +310,7 @@ impl StreamDefinition {
             schema: Some(serde_json::to_value(json)?),
             vector_indexes,
             text_indexes: Vec::new(),
+            compression: None,
         })
     }
     /// Same table shape: everything except the index configuration.
@@ -343,7 +354,8 @@ impl StreamDefinition {
             )?
             .with_vector_indexes(self.vector_indexes.clone())?
             .with_text_indexes(self.text_indexes.clone())?
-            .with_memtable_bytes(memtable_bytes()));
+            .with_memtable_bytes(memtable_bytes())
+            .with_column_compression(self.compression.as_deref()));
         }
         let mut seen = std::collections::HashSet::new();
         let fields = self
@@ -391,7 +403,8 @@ impl StreamDefinition {
         )?
         .with_vector_indexes(self.vector_indexes.clone())?
         .with_text_indexes(self.text_indexes.clone())?
-        .with_memtable_bytes(memtable_bytes()))
+        .with_memtable_bytes(memtable_bytes())
+        .with_column_compression(self.compression.as_deref()))
     }
 }
 /// Memtable size for tables without an in-memory index, from
@@ -1530,6 +1543,12 @@ impl Engine {
         definition: StreamDefinition,
         exist_ok: bool,
     ) -> Result<(), Error> {
+        let mut definition = definition;
+        // Fixed now, in the definition, for the table's whole life. A table
+        // that already exists keeps the definition it was created with.
+        definition
+            .compression
+            .get_or_insert_with(|| DEFAULT_COMPRESSION.to_owned());
         definition.table_config(&self.config.root_uri)?;
         let closed = self.closed.read().await;
         if *closed {
@@ -2800,6 +2819,58 @@ mod tests {
             {"name":"id", "type":"int64"}, {"name":"value", "type":"int64"}
         ], "primary_key":["id"]}))
         .unwrap()
+    }
+
+    /// A table defined before compression was the default has none in its
+    /// definition or its stored schema, and keeps none; a table defined now
+    /// records the default and is stored with it. Both answer SQL across the
+    /// memtable and a flushed generation, which fails outright when the
+    /// declared schema and the stored one disagree.
+    #[tokio::test]
+    async fn compression_is_fixed_by_the_definition_a_table_was_created_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), None, "cache").await;
+        let legacy = definition("legacy");
+        assert_eq!(
+            legacy.compression, None,
+            "a stored definition without it has none"
+        );
+        e.register(legacy).await.unwrap();
+        e.define(definition("current")).await.unwrap();
+        assert_eq!(
+            e.stream("current")
+                .await
+                .unwrap()
+                .definition
+                .compression
+                .as_deref(),
+            Some(DEFAULT_COMPRESSION)
+        );
+        for name in ["legacy", "current"] {
+            e.ingest(
+                name,
+                vec![json!({"id":1,"value":1}), json!({"id":2,"value":2})],
+            )
+            .await
+            .unwrap();
+            e.flush(name).await.unwrap();
+            e.ingest(
+                name,
+                vec![json!({"id":2,"value":20}), json!({"id":3,"value":3})],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(
+                    &e.query(&format!("SELECT id, value FROM {name} ORDER BY id"))
+                        .await
+                        .unwrap()
+                )
+                .unwrap(),
+                json!([{"id":1,"value":1},{"id":2,"value":20},{"id":3,"value":3}]),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]

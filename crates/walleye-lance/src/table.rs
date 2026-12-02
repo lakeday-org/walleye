@@ -195,17 +195,6 @@ impl TableConfig {
                 if primary_keys.contains(f.name()) {
                     m.insert("lance-schema:unenforced-primary-key".into(), "true".into());
                 }
-                // Columns are zstd-compressed in every generation unless the
-                // schema says otherwise. Lance alone compresses only large
-                // blocks, so a generation stored rows at about half their
-                // in-memory size; compressed, each flush and merge sends a
-                // fraction of that to object storage, and far more of a table
-                // fits in the cache. Vectors barely compress and are read
-                // whole by an index, so they are left as they are.
-                if !matches!(f.data_type(), arrow_schema::DataType::FixedSizeList(..)) {
-                    m.entry(COMPRESSION_KEY.into())
-                        .or_insert_with(|| "zstd".into());
-                }
                 f.with_metadata(m)
             })
             .collect::<Vec<_>>();
@@ -260,6 +249,41 @@ impl TableConfig {
     #[must_use]
     pub fn with_memtable_bytes(mut self, bytes: usize) -> Self {
         self.memtable_bytes = bytes.max(Table::MEMTABLE_BYTES);
+        self
+    }
+    /// Compress every column but a vector with `scheme` in each generation,
+    /// unless the schema names a compression for it already; `None` leaves
+    /// the schema as it is. Lance alone
+    /// compresses only large blocks, so a generation otherwise stores rows at
+    /// about half their in-memory size; compressed, each flush and merge sends
+    /// a fraction of that to object storage, and far more of a table fits in
+    /// the cache. Vectors barely compress and an index reads them whole.
+    ///
+    /// The declared schema must match the one the dataset was created with,
+    /// field metadata included, or queries refuse to run: a table keeps the
+    /// compression it was created with.
+    pub fn with_column_compression(mut self, scheme: Option<&str>) -> Self {
+        let Some(scheme) = scheme else {
+            return self;
+        };
+        let fields = self
+            .schema
+            .fields()
+            .iter()
+            .map(|f| {
+                if matches!(f.data_type(), arrow_schema::DataType::FixedSizeList(..)) {
+                    return f.as_ref().clone();
+                }
+                let mut m = f.metadata().clone();
+                m.entry(COMPRESSION_KEY.into())
+                    .or_insert_with(|| scheme.into());
+                f.as_ref().clone().with_metadata(m)
+            })
+            .collect::<Vec<_>>();
+        self.schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            self.schema.metadata().clone(),
+        ));
         self
     }
     /// How large this table's memtables grow, and how large one put may be.

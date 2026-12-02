@@ -32,7 +32,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -85,7 +85,9 @@ def provider_url(day: date) -> str | None:
         except urllib.error.HTTPError as e:
             if e.code in (301, 302, 303, 307):
                 return e.headers["Location"]
-            if e.code in (400, 404):
+            # A market holiday answers 422 "Market was not open"; a day with
+            # nothing published answers 404.
+            if e.code in (400, 404, 422):
                 return None
             if e.code == 429 or e.code >= 500:
                 time.sleep(min(2**attempt, 120))
@@ -144,12 +146,21 @@ def archive_only(days: list[date], archive: str, parallel: int) -> None:
         path.unlink()
         return day, f"{size / 1e6:,.0f} MB"
 
+    failed = []
     with ThreadPoolExecutor(parallel) as pool:
-        for n, f in enumerate([pool.submit(one, d) for d in days], 1):
-            day, what = f.result()
+        futures = {pool.submit(one, d): d for d in days}
+        for n, f in enumerate(as_completed(futures), 1):
+            try:
+                day, what = f.result()
+            except Exception as error:  # one bad day must not stop the rest
+                failed.append(futures[f])
+                log(f"archive {n}/{len(days)}: {futures[f]} failed: {error}")
+                continue
             with state.open("a") as s:
                 s.write(day.isoformat() + "\n")
             log(f"archive {n}/{len(days)}: {day} {what}")
+    if failed:
+        raise SystemExit(f"{len(failed)} days failed; rerun to retry them: {', '.join(map(str, failed))}")
 
 
 def batches(path: Path):
