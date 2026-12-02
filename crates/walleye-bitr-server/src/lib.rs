@@ -61,7 +61,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use walleye_bitr::{
     CAPACITY_EXCEEDED_CODE, ENCRYPTED_RECORD_CONTENT_TYPE, EncryptedRecord,
-    MAX_ENCRYPTED_RECORD_BATCH_BYTES, Replica, ReplicaError, validate_append_batch,
+    MAX_ENCRYPTED_RECORD_BATCH_BYTES, Replica, ReplicaError, StreamExtent, validate_append_batch,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -4694,6 +4694,7 @@ pub fn node_router(
         .route("/internal/v1/append-many", post(internal_append_many))
         .route("/internal/v1/commit", post(internal_commit))
         .route("/internal/v1/supersede", post(internal_supersede))
+        .route("/internal/v1/trim", post(internal_trim))
         .route("/internal/v1/control", get(internal_control_state))
         .route(
             "/internal/v1/control/metadata/freeze",
@@ -5035,6 +5036,36 @@ async fn internal_supersede(
         Ok(withdrawn) => Ok(Json(serde_json::json!({ "withdrawn": withdrawn }))),
         Err(ReplicaError::WriterFenced | ReplicaError::LsnConflict) => Err(StatusCode::CONFLICT),
         Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+/// Trims the node's copy of a stream through a prefix the coordinator has
+/// released in the archive. Only ever moves forward; a node already past it
+/// is left as it is.
+async fn internal_trim(
+    State(state): State<NodeState>,
+    headers: HeaderMap,
+    Json(prefix): Json<TrimmedPrefix>,
+) -> StatusCode {
+    if !permits_internal(&headers, state.internal_token.as_deref()) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let past = state
+        .node
+        .snapshot()
+        .trimmed
+        .iter()
+        .any(|held| held.stream == prefix.stream && held.archived_lsn >= prefix.archived_lsn);
+    if past || prefix.archived_lsn == 0 {
+        return StatusCode::NO_CONTENT;
+    }
+    match state.node.compact_archived_batch(&[(
+        prefix.stream,
+        prefix.archived_lsn,
+        prefix.writer_epoch,
+    )]) {
+        Ok(_) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -5882,6 +5913,21 @@ fn cohort_for_stream_excluding(
         .ok_or(ReplicaError::QuorumUnavailable)
 }
 
+/// A read of the released prefix is the caller asking for what a checkpoint
+/// let go of, and says so; any other archive failure is storage.
+fn archive_error(error: ArchiveError) -> ReplicaError {
+    match error {
+        ArchiveError::Released {
+            after_lsn,
+            released_lsn,
+        } => ReplicaError::Released {
+            after_lsn,
+            released_lsn,
+        },
+        error => ReplicaError::NodeStorage(error.to_string()),
+    }
+}
+
 /// Derives the host placement token from the immutable route identity. This
 /// token is intentionally independent from `EncryptedRecord.writer_epoch`:
 /// the latter is authenticated client data and must never be rewritten by a
@@ -6083,6 +6129,13 @@ struct StreamWriterState {
     writer_epoch: u64,
     committed_lsn: u64,
     records: BTreeMap<u64, EncryptedRecord>,
+}
+
+/// Where catching a member up left it: how far it holds the committed log,
+/// and what was appended to get it there.
+struct CaughtUp {
+    held: u64,
+    appended: Option<std::ops::RangeInclusive<u64>>,
 }
 
 #[derive(Default)]
@@ -6488,6 +6541,17 @@ pub struct GatewayStatus {
 /// Records appended to a catching-up member per request.
 const CATCH_UP_BATCH: usize = 256;
 
+/// Streams one archive pass works on at once.
+const ARCHIVE_STREAMS_IN_FLIGHT: usize = 16;
+
+/// Acknowledged records a writer keeps per stream once the archive holds
+/// them, so a member a moment behind is brought level from memory.
+const WRITER_RECORDS_KEPT: u64 = 128;
+
+/// How many times bringing a member level looks again after the member moved
+/// under it, before giving up until the next refusal.
+const LEVEL_ATTEMPTS: usize = 8;
+
 /// Client-facing replica gateway.
 ///
 /// [`Self::new_direct`] is the combined Fly constructor. It uses a durable
@@ -6528,18 +6592,13 @@ pub struct ReplicaGateway {
     lagging: Arc<Lagging>,
 }
 
-/// The newest batch each behind member refused, per stream, and a wake for
-/// whoever repairs them.
+/// Each member, per stream, that refused a batch for want of its
+/// predecessor after the batch had its quorum, and a wake for whoever brings
+/// them level.
 #[derive(Default)]
 struct Lagging {
-    refused: Mutex<BTreeMap<(String, String), LateRefusal>>,
+    refused: Mutex<BTreeMap<(String, String), ReplicaNode>>,
     wake: tokio::sync::Notify,
-}
-
-struct LateRefusal {
-    member: ReplicaNode,
-    records: Vec<EncryptedRecord>,
-    placement: Option<PlacementEpoch>,
 }
 
 impl ReplicaGateway {
@@ -6596,41 +6655,172 @@ impl ReplicaGateway {
             .into_iter()
             .map(|prefix| (prefix.stream, prefix.archived_lsn))
             .collect::<BTreeMap<_, _>>();
+        // A stream this member holds only a trimmed prefix of is visited too:
+        // a member that was away can have trimmed everything it held, and it
+        // is its own pass that brings it past a prefix a checkpoint released,
+        // which no peer can copy to it any more.
         let streams = snapshot
             .records
             .into_iter()
             .chain(snapshot.committed)
             .map(|record| record.stream().to_owned())
+            .chain(trimmed.keys().cloned())
             .collect::<BTreeSet<_>>();
+        // Streams are archived side by side: on an object store every step
+        // is a round trip, and one pass visiting a node's streams one after
+        // another takes as long as all of their round trips added together.
+        let streams: Vec<String> = streams.into_iter().collect();
         let mut archived_records = 0_usize;
         let mut compacted_prefixes = Vec::new();
-        for stream in streams {
-            let archived_lsn = self
-                .archive
-                .archived_lsn(&stream)
-                .await
-                .map_err(|error| ReplicaError::NodeStorage(error.to_string()))?;
-            let (records, _) = self
-                .recover_hot_tail(&stream, archived_lsn, None, None)
-                .await?;
-            if !records.is_empty() {
-                archived_records = archived_records.saturating_add(records.len());
-                self.archive
-                    .archive_committed(&records)
-                    .await
-                    .map_err(|error| ReplicaError::NodeStorage(error.to_string()))?;
-            }
-            if let Some((published_lsn, writer_epoch)) = self
-                .archive
-                .archived_tail(&stream, trimmed.get(&stream).copied().unwrap_or(0))
-                .await
-                .map_err(|error| ReplicaError::NodeStorage(error.to_string()))?
-            {
-                compacted_prefixes.push((stream, published_lsn, writer_epoch));
+        let mut failure = None;
+        for chunk in streams.chunks(ARCHIVE_STREAMS_IN_FLIGHT) {
+            let passes: Vec<_> = chunk
+                .iter()
+                .map(|stream| {
+                    self.archive_stream(stream, trimmed.get(stream).copied().unwrap_or(0))
+                })
+                .collect();
+            for (stream, result) in chunk.iter().zip(join_all(passes).await) {
+                match result {
+                    Ok((records, compacted)) => {
+                        archived_records = archived_records.saturating_add(records);
+                        if let Some((published_lsn, writer_epoch)) = compacted {
+                            compacted_prefixes.push((stream.clone(), published_lsn, writer_epoch));
+                        }
+                    }
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
             }
         }
         node.compact_archived_batch(&compacted_prefixes)?;
-        Ok(archived_records)
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(archived_records),
+        }
+    }
+
+    /// Archives one stream's newly committed records, lets this coordinator
+    /// forget the acknowledged records the archive now holds, and says how
+    /// far the local member may trim: how many records were archived, and
+    /// the archive's tail when it is past `trimmed_lsn`.
+    async fn archive_stream(
+        &self,
+        stream: &str,
+        trimmed_lsn: u64,
+    ) -> Result<(usize, Option<(u64, u64)>), ReplicaError> {
+        let archived_lsn = self
+            .archive
+            .archived_lsn(stream)
+            .await
+            .map_err(|error| ReplicaError::NodeStorage(error.to_string()))?;
+        let (records, _) = self
+            .recover_hot_tail(stream, archived_lsn, None, None)
+            .await?;
+        let archived_lsn = if records.is_empty() {
+            archived_lsn
+        } else {
+            self.archive
+                .archive_committed(&records)
+                .await
+                .map_err(|error| ReplicaError::NodeStorage(error.to_string()))?
+        };
+        self.forget_archived(stream, archived_lsn).await;
+        let compacted = self
+            .archive
+            .archived_tail(stream, trimmed_lsn)
+            .await
+            .map_err(|error| ReplicaError::NodeStorage(error.to_string()))?;
+        Ok((records.len(), compacted))
+    }
+
+    /// Drops the acknowledged records this coordinator holds for `stream`
+    /// that the archive holds through `archived_lsn`, keeping the newest
+    /// [`WRITER_RECORDS_KEPT`]. The map is what lets the writer bring a member
+    /// level with its tail and certify what it just acknowledged; anything
+    /// older a member lacks comes from the archive through catch-up, and a
+    /// resend of an archived record is proved against the archive. Without
+    /// this the map holds every record the stream was ever written.
+    async fn forget_archived(&self, stream: &str, archived_lsn: u64) {
+        let mut state = self.writer_state.lock().await;
+        if let Some(writer) = state.streams.get_mut(stream) {
+            let below = archived_lsn
+                .min(writer.committed_lsn.saturating_sub(WRITER_RECORDS_KEPT))
+                .saturating_add(1);
+            writer.records = writer.records.split_off(&below);
+        }
+    }
+
+    /// Where the stream's log begins and ends: the prefix a checkpoint
+    /// released, from the archive head, and the committed tail, from the
+    /// archive head and the hot tail after it. Reads no archived records, so
+    /// it costs the same however long the stream has lived.
+    pub async fn extent(&self, stream: &str) -> Result<StreamExtent, ReplicaError> {
+        let (released_lsn, archived_lsn) =
+            self.archive.extent(stream).await.map_err(archive_error)?;
+        let hot = self
+            .recover_with_watermark_certificate(stream, archived_lsn, None, None)
+            .await?;
+        Ok(StreamExtent {
+            released_lsn,
+            committed_lsn: hot.last().map_or(archived_lsn, EncryptedRecord::lsn),
+        })
+    }
+
+    /// Lets go of the stream's log through a checkpoint the table published
+    /// durably. See [`OpaqueArchive::release`]. When the release moved the
+    /// log's start past what this coordinator knew was committed, the writer
+    /// continues after it, and every member of the stream's cohort is trimmed
+    /// to it at once rather than at its next archive pass, so the next append
+    /// finds its predecessor on each of them.
+    pub async fn release(&self, stream: &str, through_lsn: u64) -> Result<(), ReplicaError> {
+        let (released, writer_epoch) = self
+            .archive
+            .release(stream, through_lsn)
+            .await
+            .map_err(archive_error)?;
+        let advanced = {
+            let mut state = self.writer_state.lock().await;
+            match state.streams.get_mut(stream) {
+                Some(writer) if writer.committed_lsn < released => {
+                    writer.committed_lsn = released;
+                    writer.records.clear();
+                    true
+                }
+                Some(_) => false,
+                None => true,
+            }
+        };
+        if advanced {
+            let members = self.replicas_for_stream(stream).await?;
+            let trims = members.into_iter().map(|member| {
+                let client = self.client.clone();
+                let token = self.internal_token.clone();
+                let stream = stream.to_owned();
+                async move {
+                    NodeClient::new(member, &client, &token)
+                        .trim(&stream, released, writer_epoch)
+                        .await
+                }
+            });
+            // A member that does not answer is trimmed by its own archive
+            // pass instead.
+            let _ = join_all(trims).await;
+        }
+        Ok(())
+    }
+
+    /// How many acknowledged records this coordinator holds, over every
+    /// stream it writes.
+    pub async fn acknowledged_records(&self) -> usize {
+        self.writer_state
+            .lock()
+            .await
+            .streams
+            .values()
+            .map(|stream| stream.records.len())
+            .sum()
     }
 
     /// Creates a gateway from an immutable explicit membership snapshot.
@@ -10046,22 +10236,27 @@ impl ReplicaGateway {
         let hot_state = hot.streams.get(stream);
         let mut committed = hot_state.map_or(0, |state| state.committed_lsn);
         let mut writer_epoch = hot_state.map_or(0, |state| state.writer_epoch);
+        // The prefix a checkpoint released is certified by it; the walk
+        // starts after it rather than at LSN 1.
+        let (released, _) = self.archive.extent(stream).await.map_err(archive_error)?;
         let mut records = self
             .archive
-            .recover(stream, 0)
+            .recover(stream, released)
             .await
-            .map_err(|error| ReplicaError::NodeStorage(error.to_string()))?;
+            .map_err(archive_error)?;
         records.extend(
             candidates
                 .iter()
-                .filter(|((candidate_stream, _), _)| candidate_stream == stream)
+                .filter(|((candidate_stream, lsn), _)| {
+                    candidate_stream == stream && *lsn > released
+                })
                 .map(|(_, record)| record.clone()),
         );
         records.sort_by_key(EncryptedRecord::lsn);
         records.dedup_by_key(|record| record.lsn());
-        let mut expected_lsn = 1_u64;
+        let mut expected_lsn = released.saturating_add(1);
         let mut prefix_epoch = 0_u64;
-        let mut merged = 0_u64;
+        let mut merged = released;
         for record in records {
             if record.lsn() != expected_lsn
                 || record.committed_lsn() != expected_lsn.saturating_sub(1)
@@ -12033,11 +12228,15 @@ impl ReplicaGateway {
                     .next()
                     .map_or(state.committed_lsn, |first| first.saturating_sub(1))
             });
+            // A prefix the table's checkpoint released is certified by that
+            // checkpoint; the merge starts after it.
+            let (released, _) = self.archive.extent(stream).await.map_err(archive_error)?;
+            let floor = floor.max(released);
             let archived = self
                 .archive
                 .recover(stream, floor)
                 .await
-                .map_err(|error| ReplicaError::NodeStorage(error.to_string()))?;
+                .map_err(archive_error)?;
             if !archived.is_empty() {
                 let mut records = archived;
                 records.extend(
@@ -12899,7 +13098,7 @@ impl ReplicaGateway {
                 Ok(()) => {
                     acknowledgements += 1;
                     if acknowledgements >= self.quorum {
-                        self.note_late_refusals(result_rx, records, placement);
+                        self.note_late_refusals(behind, result_rx, first.stream());
                         return Ok(acknowledgements);
                     }
                 }
@@ -12913,13 +13112,13 @@ impl ReplicaGateway {
         }
         // Short of a quorum, a member that refused for want of a predecessor
         // may simply be behind: one that was down while its peers wrote.
-        // Bring it up to date from the committed copies and offer it the
-        // batch again, rather than failing a write two members could carry.
+        // Bring it level with what this writer has acknowledged, which ends
+        // at the batch's predecessor, and offer it the batch again, rather
+        // than failing a write two members could carry.
         if !saw_fence {
             for node in behind {
-                match self.catch_up_member(first.stream(), &node).await {
-                    Ok(Some(_)) => {}
-                    _ => continue,
+                if self.bring_level(first.stream(), &node).await.is_err() {
+                    continue;
                 }
                 let client = NodeClient::new(node.clone(), &self.client, &self.internal_token);
                 if client
@@ -12943,76 +13142,235 @@ impl ReplicaGateway {
         Err(ReplicaError::QuorumUnavailable)
     }
 
-    /// Keeps listening, after a batch had its quorum, to the members that had
-    /// not answered, and notes each one that refused it for want of its
-    /// predecessor.
+    /// Notes each member that refused a batch for want of its predecessor,
+    /// once the batch had its quorum: those that already had, and, listening
+    /// on, those that had not answered yet.
     ///
     /// Such a member is behind, and catch-up alone cannot bring it level while
-    /// writes continue: catch-up copies only what is certainly committed, and
-    /// the newest record never is yet, so the member stays one short and
-    /// refuses every append after. Offering it this batch once it is caught up
-    /// to the batch's predecessor is what closes the gap, as the path short of
-    /// a quorum does inline. Here the write has already been answered, so the
-    /// repair is left to [`Self::repair_lagging`].
+    /// writes continue: catch-up copies only what is certainly committed, the
+    /// newest record never is yet, and every pass takes long enough for the
+    /// writer to move on, so the member stays behind and refuses every append
+    /// after. Only the writer knows where the tail is. The note is left to
+    /// [`Self::repair_lagging`], which brings the member level from what this
+    /// writer has acknowledged.
     fn note_late_refusals(
         &self,
+        already: Vec<ReplicaNode>,
         mut results: tokio::sync::mpsc::UnboundedReceiver<(ReplicaNode, Result<(), ReplicaError>)>,
-        records: &[EncryptedRecord],
-        placement: Option<PlacementEpoch>,
+        stream: &str,
     ) {
         let lagging = Arc::clone(&self.lagging);
-        let records = records.to_vec();
+        let stream = stream.to_owned();
+        // A member behind refuses at once, so it has usually answered before
+        // the quorum did.
+        if !already.is_empty() {
+            if let Ok(mut refused) = lagging.refused.lock() {
+                for member in already {
+                    refused.insert((member.id.clone(), stream.clone()), member);
+                }
+            }
+            lagging.wake.notify_one();
+        }
         tokio::spawn(async move {
             while let Some((member, result)) = results.recv().await {
                 if !matches!(result, Err(ReplicaError::LsnConflict)) {
                     continue;
                 }
-                let Some(stream) = records.first().map(|record| record.stream().to_owned()) else {
-                    return;
-                };
-                // Only the newest refusal matters: repairing it covers every
-                // one before it.
                 if let Ok(mut refused) = lagging.refused.lock() {
-                    refused.insert(
-                        (member.id.clone(), stream),
-                        LateRefusal {
-                            member,
-                            records: records.clone(),
-                            placement: placement.clone(),
-                        },
-                    );
+                    refused.insert((member.id.clone(), stream.clone()), member);
                 }
                 lagging.wake.notify_one();
             }
         });
     }
 
-    /// Brings each member noted by [`Self::note_late_refusals`] up to the
-    /// batch it refused, and offers it the batch again. The node's own LSN and
-    /// writer fences decide whether it takes it, exactly as for a first offer.
-    /// Returns how many members took theirs.
+    /// Brings each member noted by [`Self::note_late_refusals`] level with
+    /// what this writer has acknowledged. Returns how many are level.
     pub async fn repair_lagging(&self) -> usize {
         let refused = match self.lagging.refused.lock() {
             Ok(mut refused) => std::mem::take(&mut *refused),
             Err(_) => return 0,
         };
         let mut repaired = 0;
-        for ((_, stream), late) in refused {
-            // Already level with the batch's predecessor is as good as
-            // brought level: either way the batch is what it lacks.
-            if self.catch_up_member(&stream, &late.member).await.is_err() {
-                continue;
-            }
-            let client = NodeClient::new(late.member.clone(), &self.client, &self.internal_token);
-            if client
-                .append_and_commit_many_with_placement(&late.records, late.placement)
-                .await
-                .is_ok()
-            {
-                repaired += 1;
+        for ((_, stream), member) in refused {
+            match self.bring_level(&stream, &member).await {
+                Ok(_) => repaired += 1,
+                Err(error) => eprintln!(
+                    "lakeday.replica rejoin stream={stream} member={} outcome=error error={error}",
+                    member.id
+                ),
             }
         }
         repaired
+    }
+
+    /// Bring a member of a stream this coordinator writes level with every
+    /// record it has acknowledged, so the member takes the next append
+    /// itself. Returns the LSN range appended, none when it was level.
+    ///
+    /// The writer's acknowledged records are committed - each had a quorum -
+    /// and end at the live tail, so one append from them closes the gap
+    /// however fast writes arrive, where catch-up from the peers, which stops
+    /// short of the tail, would chase it. A member further behind than this
+    /// writer's records reach, or holding a record the committed log
+    /// replaced, is first caught up from its peers and the archive. A refusal
+    /// because the member moved meanwhile - a live append landed, or its own
+    /// archive pass trimmed past where this started - is a reason to look
+    /// again, not an error.
+    pub async fn bring_level(
+        &self,
+        stream: &str,
+        member: &ReplicaNode,
+    ) -> Result<Option<std::ops::RangeInclusive<u64>>, ReplicaError> {
+        let client = NodeClient::new(member.clone(), &self.client, &self.internal_token);
+        let mut placement: Option<Option<PlacementEpoch>> = None;
+        let mut sent: Option<std::ops::RangeInclusive<u64>> = None;
+        // How far the member's own records have been checked against its
+        // peers, where they lie below what this writer holds.
+        let mut vouched = 0_u64;
+        for _ in 0..LEVEL_ATTEMPTS {
+            let snapshot = client.snapshot(Some(stream)).await?;
+            let floor = snapshot
+                .trimmed
+                .iter()
+                .filter(|prefix| prefix.stream == stream)
+                .map(|prefix| prefix.archived_lsn)
+                .max()
+                .unwrap_or(0);
+            let own: BTreeMap<u64, EncryptedRecord> = snapshot
+                .records
+                .into_iter()
+                .filter(|record| record.stream() == stream && record.lsn() > floor)
+                .map(|record| (record.lsn(), record))
+                .collect();
+            let (committed, acknowledged) = {
+                let state = self.writer_state.lock().await;
+                match state.streams.get(stream) {
+                    Some(writer) => (
+                        writer.committed_lsn,
+                        // A member trimmed past what this writer knows is
+                        // committed wants nothing from it: an empty range,
+                        // never an inverted one.
+                        writer
+                            .records
+                            .range(floor.saturating_add(1)..)
+                            .take_while(|(lsn, _)| **lsn <= writer.committed_lsn)
+                            .map(|(lsn, record)| (*lsn, record.clone()))
+                            .collect::<BTreeMap<_, _>>(),
+                    ),
+                    None => (0, BTreeMap::new()),
+                }
+            };
+            // How far the member agrees with the acknowledged log.
+            let mut position = floor;
+            let mut disagrees = false;
+            for (lsn, record) in &own {
+                if *lsn != position.saturating_add(1) {
+                    break;
+                }
+                match acknowledged.get(lsn) {
+                    Some(acked) if acked == record => position = *lsn,
+                    Some(_) => {
+                        disagrees = true;
+                        break;
+                    }
+                    None if *lsn <= vouched => position = *lsn,
+                    None => break,
+                }
+            }
+            if position >= committed {
+                return Ok(sent);
+            }
+            if disagrees || !acknowledged.contains_key(&position.saturating_add(1)) {
+                // Beyond what this writer holds, or holding an orphan: the
+                // peers and the archive have what it needs.
+                match self.catch_up_to(stream, member).await {
+                    Ok(caught) if caught.held > vouched.max(position) => {
+                        vouched = caught.held;
+                        continue;
+                    }
+                    Ok(_) => return Err(ReplicaError::LsnConflict),
+                    Err(ReplicaError::LsnConflict) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            let missing: Vec<EncryptedRecord> = acknowledged
+                .range(position.saturating_add(1)..)
+                .map(|(_, record)| record.clone())
+                .collect();
+            if placement.is_none() {
+                placement = Some(self.level_placement(stream, &client).await?);
+            }
+            let placement = placement.clone().flatten();
+            match self.append_in_batches(&client, &missing, placement).await {
+                Ok(()) => {
+                    let (first, last) = (
+                        missing.first().map_or(0, EncryptedRecord::lsn),
+                        missing.last().map_or(0, EncryptedRecord::lsn),
+                    );
+                    sent = Some(match sent {
+                        Some(range) => *range.start()..=last,
+                        None => first..=last,
+                    });
+                }
+                Err(ReplicaError::LsnConflict) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(ReplicaError::LsnConflict)
+    }
+
+    /// The placement a member being brought level is fenced to and appended
+    /// under: the stream's current route. The member was away while the route
+    /// moved on, so its fence may name a route that is gone; it is fenced to
+    /// the current one first, exactly as a route change fences every member,
+    /// and an older coordinator's late append is refused from then on.
+    async fn level_placement(
+        &self,
+        stream: &str,
+        client: &NodeClient<'_>,
+    ) -> Result<Option<PlacementEpoch>, ReplicaError> {
+        let Some(manifest) = self.read_manifest_quorum().await? else {
+            return Ok(None);
+        };
+        let route = manifest
+            .stream_segments
+            .get(stream)
+            .and_then(|segments| segments.last())
+            .cloned()
+            .ok_or(ReplicaError::QuorumUnavailable)?;
+        let placement = placement_for_route(stream, &route);
+        client.install_placement_fence(stream, &placement).await?;
+        Ok(Some(placement))
+    }
+
+    /// Appends committed records to one member in order, one writer epoch and
+    /// at most [`CATCH_UP_BATCH`] records per append.
+    async fn append_in_batches(
+        &self,
+        client: &NodeClient<'_>,
+        records: &[EncryptedRecord],
+        placement: Option<PlacementEpoch>,
+    ) -> Result<(), ReplicaError> {
+        let mut batch: Vec<EncryptedRecord> = Vec::new();
+        for record in records {
+            if batch.last().is_some_and(|previous: &EncryptedRecord| {
+                previous.writer_epoch() != record.writer_epoch()
+            }) || batch.len() >= CATCH_UP_BATCH
+            {
+                client
+                    .append_and_commit_many_with_placement(&batch, placement.clone())
+                    .await?;
+                batch.clear();
+            }
+            batch.push(record.clone());
+        }
+        if !batch.is_empty() {
+            client
+                .append_and_commit_many_with_placement(&batch, placement)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Resolves once a member has been noted as behind since the last call
@@ -13168,7 +13526,7 @@ impl ReplicaGateway {
             .archive
             .recover(stream, after_lsn)
             .await
-            .map_err(|error| ReplicaError::NodeStorage(error.to_string()))?;
+            .map_err(archive_error)?;
         if let Some(limit) = committed_lsn {
             archived.retain(|record| record.lsn() <= limit);
         }
@@ -13191,7 +13549,7 @@ impl ReplicaGateway {
                 .archive
                 .recover(stream, hot_after)
                 .await
-                .map_err(|error| ReplicaError::NodeStorage(error.to_string()))?;
+                .map_err(archive_error)?;
             if let Some(limit) = committed_lsn {
                 late.retain(|record| record.lsn() <= limit);
             }
@@ -14140,9 +14498,22 @@ impl ReplicaGateway {
         stream: &str,
         member: &ReplicaNode,
     ) -> Result<Option<std::ops::RangeInclusive<u64>>, ReplicaError> {
+        Ok(self.catch_up_to(stream, member).await?.appended)
+    }
+
+    /// [`Self::catch_up_member`], saying also how far the member then holds
+    /// the committed log, every record of it checked against its peers.
+    async fn catch_up_to(
+        &self,
+        stream: &str,
+        member: &ReplicaNode,
+    ) -> Result<CaughtUp, ReplicaError> {
         let cohort = self.replicas_for_stream(stream).await?;
         if !cohort.iter().any(|node| node.id == member.id) {
-            return Ok(None);
+            return Ok(CaughtUp {
+                held: 0,
+                appended: None,
+            });
         }
         let snapshots = self.fetch_snapshots(&cohort, Some(stream)).await;
         let Some(own) = snapshots
@@ -14227,11 +14598,15 @@ impl ReplicaGateway {
         // What the peers have already archived and trimmed comes back from
         // the archive, which holds exactly the committed prefix.
         if peers_trimmed > floor {
+            // Below the released prefix there is nothing to read: the member
+            // is brought past it by its own archive pass, which trims it to
+            // the archive's tail.
+            let (released, _) = self.archive.extent(stream).await.map_err(archive_error)?;
             for record in self
                 .archive
-                .recover(stream, floor)
+                .recover(stream, floor.max(released))
                 .await
-                .map_err(|error| ReplicaError::NodeStorage(error.to_string()))?
+                .map_err(archive_error)?
             {
                 if record.lsn() > peers_trimmed {
                     break;
@@ -14303,52 +14678,22 @@ impl ReplicaGateway {
             expected = expected.saturating_add(1);
         }
         let Some(first) = missing.first().map(EncryptedRecord::lsn) else {
-            return Ok(None);
+            return Ok(CaughtUp {
+                held: position,
+                appended: None,
+            });
         };
         let last = missing.last().map_or(first, EncryptedRecord::lsn);
-        // The member was away while the stream's route moved on, so its
-        // placement fence may name a route that is gone. Committed history is
-        // copied under the stream's current route: the member is fenced to it
-        // first, exactly as a route change fences every member, and an older
-        // coordinator's late append is refused from then on.
-        let placement = match self.read_manifest_quorum().await? {
-            Some(manifest) => {
-                let route = manifest
-                    .stream_segments
-                    .get(stream)
-                    .and_then(|segments| segments.last())
-                    .cloned()
-                    .ok_or(ReplicaError::QuorumUnavailable)?;
-                let placement = placement_for_route(stream, &route);
-                client.install_placement_fence(stream, &placement).await?;
-                Some(placement)
-            }
-            None => None,
-        };
-        // An append is one writer epoch.
-        let mut batch: Vec<EncryptedRecord> = Vec::new();
-        for record in missing {
-            if batch.last().is_some_and(|previous: &EncryptedRecord| {
-                previous.writer_epoch() != record.writer_epoch()
-            }) || batch.len() >= CATCH_UP_BATCH
-            {
-                client
-                    .append_and_commit_many_with_placement(&batch, placement.clone())
-                    .await?;
-                batch.clear();
-            }
-            batch.push(record);
-        }
-        if !batch.is_empty() {
-            client
-                .append_and_commit_many_with_placement(&batch, placement)
-                .await?;
-        }
+        let placement = self.level_placement(stream, &client).await?;
+        self.append_in_batches(&client, &missing, placement).await?;
         eprintln!(
             "lakeday.replica catch_up stream={stream} member={} from_lsn={first} to_lsn={last}",
             member.id
         );
-        Ok(Some(first..=last))
+        Ok(CaughtUp {
+            held: last,
+            appended: Some(first..=last),
+        })
     }
 
     /// Bring the local member up to date on every stream its cohort routes to
@@ -14676,6 +15021,14 @@ impl walleye_bitr::ReplicaGateway for ReplicaGateway {
         )
         .await
     }
+
+    async fn extent(&self, stream: &str) -> Result<StreamExtent, ReplicaError> {
+        ReplicaGateway::extent(self, stream).await
+    }
+
+    async fn release(&self, stream: &str, through_lsn: u64) -> Result<(), ReplicaError> {
+        ReplicaGateway::release(self, stream, through_lsn).await
+    }
 }
 
 /// Builds the gateway router around a shared gateway state.
@@ -14687,6 +15040,8 @@ pub fn gateway_router(gateway: Arc<ReplicaGateway>) -> Router {
         .route("/v1/append", post(gateway_append))
         .route("/v1/append-many", post(gateway_append_many))
         .route("/v1/records", get(gateway_records))
+        .route("/v1/extent", get(gateway_extent))
+        .route("/v1/release", post(gateway_release))
         .route("/v1/admin/repair", post(gateway_repair))
         .route("/v1/admin/status", get(admin_status))
         .route("/v1/admin/rebalance", post(admin_rebalance))
@@ -15064,6 +15419,59 @@ async fn gateway_records(
     {
         Ok(records) => Json(records).into_response(),
         Err(error) => gateway_recovery_error(error, &query, "recovery"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExtentQuery {
+    stream: String,
+}
+
+async fn gateway_extent(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Query(query): Query<ExtentQuery>,
+) -> Response {
+    if !state.gateway.auth.permits(&headers, &query.stream) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let _admission = match state.gateway.admit_read().await {
+        Ok(admission) => admission,
+        Err(error) => return (recovery_status(error), "extent unavailable").into_response(),
+    };
+    match state.gateway.extent(&query.stream).await {
+        Ok(extent) => Json(extent).into_response(),
+        Err(error) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"replica_extent_failed","stream":query.stream,"error":error.to_string()})
+            );
+            (recovery_status(error), "extent unavailable").into_response()
+        }
+    }
+}
+
+async fn gateway_release(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<walleye_bitr::ReleaseRequest>,
+) -> Response {
+    if !state.gateway.auth.permits(&headers, &request.stream) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state
+        .gateway
+        .release(&request.stream, request.through_lsn)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"replica_release_failed","stream":request.stream,"error":error.to_string()})
+            );
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
     }
 }
 
@@ -15982,6 +16390,31 @@ impl<'a> NodeClient<'a> {
             StatusCode::CONFLICT => Err(ReplicaError::LsnConflict),
             StatusCode::UNAUTHORIZED => Err(ReplicaError::GatewayUnauthorized),
             _ => Err(ReplicaError::NodeUnavailable),
+        }
+    }
+
+    async fn trim(
+        &self,
+        stream: &str,
+        archived_lsn: u64,
+        writer_epoch: u64,
+    ) -> Result<(), ReplicaError> {
+        let response = self
+            .http
+            .post(format!("{}/internal/v1/trim", self.node.url))
+            .header(INTERNAL_AUTH_HEADER, self.internal_token)
+            .json(&TrimmedPrefix {
+                stream: stream.to_owned(),
+                archived_lsn,
+                writer_epoch,
+            })
+            .send()
+            .await
+            .map_err(|_| ReplicaError::NodeUnavailable)?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(ReplicaError::NodeUnavailable)
         }
     }
 

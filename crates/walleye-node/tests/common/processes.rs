@@ -41,6 +41,9 @@ pub fn fast() -> LeaseConfig {
     }
 }
 
+/// How long a launch node takes between opening and accepting connections.
+const LAUNCH_OPENING: Duration = Duration::from_millis(1_500);
+
 pub enum Command {
     Pause(Duration),
     Kill,
@@ -65,7 +68,7 @@ impl Proc {
         bitr: Option<&str>,
         lease: LeaseConfig,
     ) -> Self {
-        Self::start_inner(node_id, root, cache, bitr, lease, None).await
+        Self::start_inner(node_id, root, cache, bitr, lease, None, Duration::ZERO).await
     }
 
     /// Start a launch node: the engine and, in the same process, its own
@@ -79,7 +82,16 @@ impl Proc {
         replica: CombinedReplica,
     ) -> Self {
         let gateway = format!("http://{}", replica.gateway_address);
-        Self::start_inner(node_id, root, cache, Some(&gateway), lease, Some(replica)).await
+        Self::start_inner(
+            node_id,
+            root,
+            cache,
+            Some(&gateway),
+            lease,
+            Some(replica),
+            LAUNCH_OPENING,
+        )
+        .await
     }
 
     async fn start_inner(
@@ -89,10 +101,13 @@ impl Proc {
         bitr: Option<&str>,
         lease: LeaseConfig,
         replica: Option<CombinedReplica>,
+        opening: Duration,
     ) -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        // The address is chosen now and bound only once the process is open,
+        // as the binary binds it: whatever a peer sends before then finds
+        // nobody there, which is what a starting Machine offers too.
+        let address = free_address();
+        let base = format!("http://{address}");
         let config = Config {
             node_id: node_id.into(),
             listen: base.clone(),
@@ -117,24 +132,41 @@ impl Proc {
                 .enable_all()
                 .build()
                 .unwrap();
+            // The replica stops when told to, after the engine's handover, as
+            // the binary stops it; a kill ends it with everything else.
+            let (stop_replica, replica_stop) = tokio::sync::oneshot::channel::<()>();
             let replica = async move {
                 match replica {
                     Some(replica) => {
-                        if let Err(error) = serve_combined(replica, std::future::pending()).await {
+                        let stop = async {
+                            let _ = replica_stop.await;
+                        };
+                        if let Err(error) = serve_combined(replica, stop).await {
                             eprintln!("test replica stopped: {error}");
                         }
-                        std::future::pending::<()>().await
                     }
                     None => std::future::pending::<()>().await,
                 }
             };
             let engine = async move {
-                let service = Service::open(config).await.unwrap();
+                let service = Service::prepare(config).await.unwrap();
                 let app = router(service.clone());
+                // A launch Machine takes a moment between opening and
+                // listening: its replica and its warm-up start in between.
+                tokio::time::sleep(opening).await;
                 use axum::serve::ListenerExt;
-                let listener = TcpListener::from_std(listener).unwrap().tap_io(|tcp| {
+                let mut bound = TcpListener::bind(&address).await;
+                for _ in 0..100 {
+                    if bound.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    bound = TcpListener::bind(&address).await;
+                }
+                let listener = bound.unwrap().tap_io(|tcp| {
                     let _ = tcp.set_nodelay(true);
                 });
+                service.start().await.unwrap();
                 let (quit, quitting) = tokio::sync::oneshot::channel::<()>();
                 let server = tokio::spawn(async move {
                     let _ = axum::serve(listener, app)
@@ -161,25 +193,35 @@ impl Proc {
                             }
                         }
                         // Gone without a word, as a crash leaves it.
-                        Command::Kill => return,
+                        Command::Kill => return false,
                         // As the binary stops on SIGTERM: hand the tables
                         // over while still answering, then stop serving.
                         Command::Stop => {
                             service.release().await;
+                            service.quiesce();
+                            // As the binary does: go on accepting for as
+                            // long as a proxy may still route here.
+                            tokio::time::sleep(Duration::from_secs(3)).await;
                             let _ = quit.send(());
                             let _ = server.await;
                             service.close().await;
-                            return;
+                            return true;
                         }
                     }
                 }
+                false
             };
             // The replica runs beside the engine for as long as the engine
             // does, and stops with it.
             runtime.block_on(async move {
-                tokio::select! {
-                    () = engine => {}
-                    () = replica => {}
+                tokio::pin!(replica);
+                let graceful = tokio::select! {
+                    graceful = engine => graceful,
+                    () = &mut replica => false,
+                };
+                if graceful {
+                    let _ = stop_replica.send(());
+                    let _ = tokio::time::timeout(Duration::from_secs(20), &mut replica).await;
                 }
             });
             // Wait for the workers to stop, so a killed process's port is
@@ -568,8 +610,81 @@ pub struct Launch {
     pub root: String,
     pub archive: Arc<OpaqueArchive>,
     pub members: Vec<ReplicaNode>,
+    /// Where each replica's storage listener binds: its member address
+    /// itself, or behind a proxy that adds the peer latency.
+    storage: Vec<String>,
     gateways: Vec<String>,
     data: std::path::PathBuf,
+}
+
+/// What a launch cluster runs over, beyond the defaults of one machine: the
+/// latency of each archive request, as an object store across a network
+/// adds, and the one-way latency between replicas.
+#[derive(Clone, Copy, Default)]
+pub struct Conditions {
+    pub archive: Duration,
+    pub peer: Duration,
+}
+
+/// Forwards connections to `listen` on to `upstream`, delivering every byte
+/// `delay` after it was sent, in each direction. A connection to a replica
+/// that is down is closed, as it would be.
+fn delayed_proxy(listen: &str, upstream: String, delay: Duration) {
+    let listener = std::net::TcpListener::bind(listen).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    tokio::spawn(async move {
+        let listener = TcpListener::from_std(listener).unwrap();
+        loop {
+            let Ok((inbound, _)) = listener.accept().await else {
+                continue;
+            };
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(outbound) = tokio::net::TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                let _ = inbound.set_nodelay(true);
+                let _ = outbound.set_nodelay(true);
+                let (in_read, in_write) = inbound.into_split();
+                let (out_read, out_write) = outbound.into_split();
+                tokio::join!(
+                    delayed_copy(in_read, out_write, delay),
+                    delayed_copy(out_read, in_write, delay)
+                );
+            });
+        }
+    });
+}
+
+async fn delayed_copy(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    delay: Duration,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    let reader = async move {
+        let mut buffer = vec![0_u8; 64 * 1024];
+        while let Ok(read) = from.read(&mut buffer).await {
+            if read == 0
+                || sender
+                    .send((Instant::now() + delay, buffer[..read].to_vec()))
+                    .is_err()
+            {
+                break;
+            }
+        }
+    };
+    let writer = async move {
+        while let Some((due, bytes)) = receiver.recv().await {
+            tokio::time::sleep_until(due.into()).await;
+            if to.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown().await;
+    };
+    tokio::join!(reader, writer);
 }
 
 fn free_address() -> String {
@@ -579,17 +694,54 @@ fn free_address() -> String {
 
 impl Launch {
     pub fn new(dir: &std::path::Path) -> Self {
+        Self::under(dir, Conditions::default())
+    }
+
+    /// A launch cluster over `conditions`. Call it inside the test's runtime:
+    /// the peer proxies run there, and outlive every node.
+    pub fn under(dir: &std::path::Path, conditions: Conditions) -> Self {
         keys();
-        let store: Arc<dyn object_store_bitr::ObjectStore> =
+        let memory: Arc<dyn object_store_bitr::ObjectStore> =
             Arc::new(object_store_bitr::memory::InMemory::new());
+        let store: Arc<dyn object_store_bitr::ObjectStore> = if conditions.archive.is_zero() {
+            memory
+        } else {
+            let wait = conditions.archive;
+            Arc::new(object_store_bitr::throttle::ThrottledStore::new(
+                memory,
+                object_store_bitr::throttle::ThrottleConfig {
+                    wait_get_per_call: wait,
+                    wait_put_per_call: wait,
+                    wait_list_per_call: wait,
+                    wait_delete_per_call: wait,
+                    ..Default::default()
+                },
+            ))
+        };
         let archive = Arc::new(OpaqueArchive::new(store, "bitr", 16).expect("archive"));
-        let members = (0..3)
-            .map(|i| ReplicaNode::new(format!("node-{i}"), format!("http://{}", free_address())))
+        let addresses: Vec<String> = (0..3).map(|_| free_address()).collect();
+        let storage: Vec<String> = if conditions.peer.is_zero() {
+            addresses.clone()
+        } else {
+            addresses
+                .iter()
+                .map(|address| {
+                    let behind = free_address();
+                    delayed_proxy(address, behind.clone(), conditions.peer);
+                    behind
+                })
+                .collect()
+        };
+        let members = addresses
+            .iter()
+            .enumerate()
+            .map(|(i, address)| ReplicaNode::new(format!("node-{i}"), format!("http://{address}")))
             .collect();
         Self {
             root: format!("file://{}/store", dir.display()),
             archive,
             members,
+            storage,
             gateways: (0..3).map(|_| free_address()).collect(),
             data: dir.join("replicas"),
         }
@@ -612,12 +764,15 @@ impl Launch {
             admin_token: String::new(),
             quorum: 2,
             archive: Arc::clone(&self.archive),
-            storage_address: self.members[index]
-                .url
-                .trim_start_matches("http://")
-                .to_owned(),
+            storage_address: self.storage[index].clone(),
             gateway_address: self.gateways[index].clone(),
         }
+    }
+
+    /// Delete node `index`'s replica volume, as stopping an instance deletes
+    /// every Machine's: its next start seeds from the archive.
+    pub fn wipe(&self, index: usize) {
+        let _ = std::fs::remove_dir_all(self.data.join(format!("node-{index}")));
     }
 
     /// Start node `index`, engine and replica together.

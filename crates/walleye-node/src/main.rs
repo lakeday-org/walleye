@@ -2,6 +2,16 @@
 use std::{future::IntoFuture, sync::Arc};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // What an image build checks against its label before it pushes: the
+    // digest of the source tree this binary was compiled from.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!(
+            "walleye-node {} source-sha256 {}",
+            env!("CARGO_PKG_VERSION"),
+            walleye_node::SOURCE_SHA256
+        );
+        return Ok(());
+    }
     // V8 sets up process-global memory protection keys, and a thread created
     // before that setup cannot later enter an isolate. Workers run on the
     // blocking pool, so the platform has to start before the runtime builds
@@ -25,7 +35,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         walleye_node::Config::from_env()?
     };
-    let service = walleye_node::Service::open(config).await?;
+    // Open everything, bind the listener, and only then join the cluster: a
+    // lease published before the listener is bound sends peers' forwards to
+    // an address that refuses them.
+    let service = walleye_node::Service::prepare(config).await?;
     let listener = match tokio::net::TcpListener::bind(&service.config.listen).await {
         Ok(listener) => listener,
         // A host without IPv6 cannot bind the dual-stack default; fall back to
@@ -56,6 +69,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             let _ = stopped.await;
         })
         .into_future();
+    // The listener is bound, so a peer that connects now is queued until the
+    // server below accepts it rather than refused.
+    service.start().await?;
     let bitr = async {
         if service.config.bitr {
             walleye_bitr_server::daemon::run_until(Vec::new(), async {
@@ -67,8 +83,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     tokio::pin!(server, bitr);
-    let (result, closed) = tokio::select! {
-        r=&mut server=>(r.map_err(Into::into), false),r=&mut bitr=>(r, false),r=service.discover()=>(r, false),
+    let (result, closed, bitr_running) = tokio::select! {
+        r=&mut server=>(r.map_err(Into::into), false, true),r=&mut bitr=>(r, false, false),r=service.discover()=>(r, false, true),
         _=shutdown()=> {
             // Everything from here runs with the embedded replica still
             // serving: the release flushes each table through it, and a write
@@ -106,7 +122,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             let mut replica_running = true;
             loop {
                 tokio::select! {
-                    r = &mut drain => break (r, true),
+                    r = &mut drain => break (r, true, replica_running),
                     r = &mut bitr, if replica_running => {
                         // The replica ended on its own mid-drain. The drain
                         // goes on; whatever it still has to make durable
@@ -125,8 +141,22 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         service.close().await;
     }
     let _ = stop_bitr.send(());
+    // The replica archives what it holds before it ends: a stopped instance's
+    // volumes are deleted, and what the archive does not have is gone.
+    if bitr_running && service.config.bitr {
+        match tokio::time::timeout(REPLICA_STOP_BUDGET, &mut bitr).await {
+            Ok(Err(error)) => {
+                eprintln!("walleye.shutdown stage=replica outcome=error error={error}")
+            }
+            Ok(Ok(())) => {}
+            Err(_) => eprintln!("walleye.shutdown stage=replica outcome=timeout"),
+        }
+    }
     result
 }
+
+/// Longest the process waits for its replica's last archive pass.
+const REPLICA_STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How long a stopping process keeps accepting requests after it has handed
 /// its tables over. Fly Proxy was measured acting on a routing change in about

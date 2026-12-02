@@ -211,14 +211,62 @@ pub async fn serve_combined(
     let gateway_listener = TcpListener::bind(&gateway_address).await?;
     let storage_app = node_router(Arc::clone(&node), root_key, Some(&internal_token))?;
     let gateway_app = gateway_router(Arc::clone(&gateway));
-    let result = tokio::select! {
-        result = axum::serve(storage_listener, storage_app) => result.map_err(Into::into),
-        result = axum::serve(gateway_listener, gateway_app) => result.map_err(Into::into),
-        result = archive_loop(Arc::clone(&gateway), Arc::clone(&node)) => result,
-        result = catch_up_loop(Arc::clone(&gateway)) => result,
-        () = stop => Ok(()),
+    let serving = async {
+        let result: Result<(), Box<dyn std::error::Error>> = tokio::select! {
+            result = axum::serve(storage_listener, storage_app) => result.map_err(Into::into),
+            result = axum::serve(gateway_listener, gateway_app) => result.map_err(Into::into),
+            result = archive_loop(Arc::clone(&gateway), Arc::clone(&node)) => result,
+            result = catch_up_loop(Arc::clone(&gateway)) => result,
+            result = rejoin_loop(Arc::clone(&gateway)) => result,
+        };
+        result
     };
-    result
+    tokio::pin!(serving);
+    tokio::select! {
+        result = &mut serving => result,
+        () = stop => {
+            // Still serving its peers while it does: their last archive
+            // passes read this member too.
+            tokio::select! {
+                () = final_archive(&gateway, &node) => Ok(()),
+                result = &mut serving => result,
+            }
+        }
+    }
+}
+
+/// How long a stopping replica keeps archiving before it lets go.
+const FINAL_ARCHIVE_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Archives everything this member holds committed before the process ends.
+///
+/// A stopped instance's volumes are deleted and a started one seeds from the
+/// archive, so a record committed after the last one-second pass would
+/// otherwise be gone from the log - and the handover that runs just before
+/// this, flushing and claiming tables, is exactly what writes such records.
+/// Passes repeat until one archives nothing, or the budget runs out.
+async fn final_archive(gateway: &Arc<ReplicaGateway>, node: &Arc<DiskReplica>) {
+    let started = std::time::Instant::now();
+    let mut archived = 0_usize;
+    let outcome = loop {
+        if started.elapsed() > FINAL_ARCHIVE_BUDGET {
+            break "budget".to_owned();
+        }
+        match gateway.archive_local_commits(node).await {
+            Ok(0) => break "complete".to_owned(),
+            Ok(records) => archived = archived.saturating_add(records),
+            Err(error) => {
+                if started.elapsed() > FINAL_ARCHIVE_BUDGET / 3 {
+                    break format!("error error={error}");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    };
+    eprintln!(
+        "lakeday.replica shutdown stage=archive records={archived} elapsed_ms={} outcome={outcome}",
+        started.elapsed().as_millis()
+    );
 }
 
 fn direct_nodes() -> Result<Vec<crate::ReplicaNode>, Box<dyn std::error::Error>> {
@@ -286,15 +334,13 @@ async fn archive_loop(
 /// write quorum for those positions until it holds them. The first pass runs
 /// as soon as the listeners are up and repeats at once while it finds work;
 /// after that it runs every few seconds, which also restores a member that
-/// fell behind without restarting.
+/// fell behind without restarting. It brings the replica as far as its peers
+/// can prove committed; the last stretch to the live tail comes from each
+/// stream's writer, in [`rejoin_loop`].
 async fn catch_up_loop(gateway: Arc<ReplicaGateway>) -> Result<(), Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
     let mut complete = false;
     loop {
-        let repaired = gateway.repair_lagging().await;
-        if repaired > 0 {
-            eprintln!("lakeday.replica catch_up outcome=rejoined members={repaired}");
-        }
         match gateway.catch_up_local().await {
             Ok(0) => {
                 if !complete {
@@ -304,12 +350,7 @@ async fn catch_up_loop(gateway: Arc<ReplicaGateway>) -> Result<(), Box<dyn std::
                         started.elapsed().as_millis()
                     );
                 }
-                // A member refusing live appends is behind now, not in five
-                // seconds.
-                tokio::select! {
-                    () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-                    () = gateway.lagging_noted() => {}
-                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
             Ok(appended) => {
                 eprintln!("lakeday.replica catch_up outcome=appended records={appended}");
@@ -318,6 +359,24 @@ async fn catch_up_loop(gateway: Arc<ReplicaGateway>) -> Result<(), Box<dyn std::
                 eprintln!("lakeday.replica catch_up outcome=error error={error}");
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
+        }
+    }
+}
+
+/// Brings level, as soon as it is noticed, every member that refused a live
+/// append this coordinator wrote for want of its predecessor. Only the
+/// writer knows where a stream's tail is, so this is what lets a member that
+/// is behind take live appends again while writes carry on.
+async fn rejoin_loop(gateway: Arc<ReplicaGateway>) -> Result<(), Box<dyn std::error::Error>> {
+    loop {
+        gateway.lagging_noted().await;
+        let started = std::time::Instant::now();
+        let repaired = gateway.repair_lagging().await;
+        if repaired > 0 {
+            eprintln!(
+                "lakeday.replica rejoin outcome=level members={repaired} elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
         }
     }
 }

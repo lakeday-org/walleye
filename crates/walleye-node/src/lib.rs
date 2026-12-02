@@ -68,8 +68,9 @@ impl Config {
     /// route; generated and printed when absent), `WALLEYE_DIR`
     /// (`./walleye-cache`), `WALLEYE_RAM_GB` (1), `WALLEYE_NVME_GB` (8), `WALLEYE_BITR_URL` (enables Bitr cluster mode),
     /// `WALLEYE_MEMBERS` (`id=http://host:8080,...`) with `WALLEYE_NODE_ID`
-    /// naming this member, `WALLEYE_ADVERTISE_URL` (where peers reach a node
-    /// started without `WALLEYE_MEMBERS`; `http://localhost:<port>`), and the
+    /// naming this member, `WALLEYE_ADVERTISE_URL` (where peers reach this
+    /// node: it replaces this node's own entry in `WALLEYE_MEMBERS`, and
+    /// without a member list it is `http://localhost:<port>`), and the
     /// lease timings `WALLEYE_LEASE_TTL_MS` (10000), `WALLEYE_LEASE_SKEW_MS`
     /// (2000) and `WALLEYE_OWNERSHIP_SAMPLE_MS` (2000).
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
@@ -104,6 +105,11 @@ impl Config {
             Some(list) => {
                 let node_id = get("WALLEYE_NODE_ID")
                     .ok_or("WALLEYE_NODE_ID is required with WALLEYE_MEMBERS")?;
+                // Where this node answers, when it says: its own entry in the
+                // member list can name it by a hostname its peers resolve
+                // only some time after it starts, and its lease tells them to
+                // forward to that entry at once.
+                let advertise = get("WALLEYE_ADVERTISE_URL");
                 let members = list
                     .split(',')
                     .map(str::trim)
@@ -112,6 +118,10 @@ impl Config {
                         let (id, endpoint) = entry
                             .split_once('=')
                             .ok_or("WALLEYE_MEMBERS entries are id=http://host:port")?;
+                        let endpoint = match &advertise {
+                            Some(advertise) if id == node_id => advertise.as_str(),
+                            _ => endpoint,
+                        };
                         Ok(Node::new(id, endpoint, 1.0)?)
                     })
                     .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
@@ -301,7 +311,18 @@ async fn quorum_state(client: &reqwest::Client, gateway: &str) -> (bool, serde_j
 }
 
 impl Service {
+    /// [`Self::prepare`] and [`Self::start`] together, for a host that
+    /// accepts connections before it opens the service or never takes any.
     pub async fn open(config: Config) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
+        let service = Self::prepare(config).await?;
+        service.start().await?;
+        Ok(service)
+    }
+
+    /// Everything but joining the cluster: the storage, the engine and the
+    /// cache are open, and nothing of this process is visible to its peers
+    /// yet. [`Self::start`] joins it, once the process accepts connections.
+    pub async fn prepare(config: Config) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
         use_tls();
         let ring = Arc::new(Membership::new(config.members.clone())?);
         if config.token.len() < 16
@@ -411,17 +432,30 @@ impl Service {
                 serde_json::json!({"ready": true})
             }),
         });
-        // Three things run for the life of the node: the disk the Bitr log
-        // takes is reported so the cache's ceiling tracks it, tables nobody
-        // is using are closed so their memory returns to the budget, and
-        // readiness is established and then kept current.
-        service.clone().spawn_disk_sampler();
-        service.clone().spawn_idle_sweeper();
-        service.clone().spawn_view_driver();
-        service.clone().spawn_alarms();
-        service.clone().spawn_readiness();
-        service.clone().spawn_ownership();
         Ok(service)
+    }
+
+    /// Join the cluster: publish this process's lease, and start what runs
+    /// for the life of the node. Call it once the process accepts connections
+    /// on the address its lease names - from then on peers forward to it and
+    /// its sweeps claim tables for it, and a peer that cannot connect tells
+    /// its caller the owner is unreachable.
+    pub async fn start(self: &Arc<Self>) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(engine) = &self.engine {
+            engine.start().await.map_err(|error| error.to_string())?;
+        }
+        // For the life of the node: the disk the Bitr log takes is reported
+        // so the cache's ceiling tracks it, tables nobody is using are closed
+        // so their memory returns to the budget, readiness is established and
+        // kept current, and ownership, alarms and views are driven.
+        self.clone().spawn_disk_sampler();
+        self.clone().spawn_idle_sweeper();
+        self.clone().spawn_view_driver();
+        self.clone().spawn_alarms();
+        self.clone().spawn_readiness();
+        self.clone().spawn_ownership();
+        self.clone().spawn_served();
+        Ok(())
     }
 
     /// Fire alarms on the keys this process owns, each when it comes due.
@@ -485,6 +519,25 @@ impl Service {
                 tokio::select! {
                     _ = &mut changed => {}
                     _ = tokio::time::sleep(std::time::Duration::from_millis(wait)) => {}
+                }
+            }
+        });
+    }
+
+    /// Keep the network half of "every table is served" current: reopen
+    /// tables whose open failed and check every live peer is reachable. Its
+    /// own loop, so a peer that never answers slows only this, never a sweep.
+    fn spawn_served(self: Arc<Self>) {
+        let Some(engine) = &self.engine else { return };
+        let every = engine.ownership().config().sample();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                if self.quiescing.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(engine) = &self.engine {
+                    engine.check_served().await;
                 }
             }
         });
@@ -897,6 +950,20 @@ pub fn use_tls() {
     });
 }
 
+/// The digest of the source tree this binary was compiled from, or `unset`
+/// for a build that did not ask for it (see `build.rs`).
+pub const SOURCE_SHA256: &str = env!("WALLEYE_SOURCE_SHA256");
+
+/// Which binary is answering: its version and the digest of the source tree it
+/// was compiled from, so a run can check the running binary rather than the
+/// image's label.
+async fn version() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "source_sha256": SOURCE_SHA256,
+    }))
+}
+
 /// Every route the node serves, each with what it asks of its caller.
 pub(crate) fn routes() -> access::Routes<Arc<Service>> {
     use access::{Required::*, Scope::*};
@@ -910,6 +977,7 @@ pub(crate) fn routes() -> access::Routes<Arc<Service>> {
         .route(Method::POST, "/internal/cache/flush", System, flush)
         .route(Method::GET, "/internal/ownership", System, ownership)
         .route(Method::GET, "/internal/alarms", System, alarms)
+        .route(Method::GET, "/internal/version", System, version)
         .route(Method::POST, "/v1/streams", Data(Manage), define)
         .route(
             Method::POST,
@@ -965,6 +1033,14 @@ async fn healthz(State(s): State<Arc<Service>>) -> Response {
 /// with one address has to ask: is the whole cluster serving, rather than a
 /// quorum of it. A ready answer names the members that are serving, so the
 /// caller can tell those apart without reaching each node.
+///
+/// `?require=all&tables=served` adds the table question, which only this node
+/// can answer for itself: it has judged the leases it found at start, every
+/// table has a live owner, it is handing nothing back, every table it holds
+/// has an open writer, and it reaches every live peer where that peer says it
+/// is. A caller that gets this from every node may call the cluster running
+/// and have every table answer its first request. A roll or a swap asks
+/// without it: they move tables on purpose.
 async fn readyz(
     State(s): State<Arc<Service>>,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -990,6 +1066,19 @@ async fn readyz(
                 serving + absent
             ));
         }
+    }
+    // `tables=served` asks, beyond the members, whether every table is served
+    // from here: settled owners, open writers, reachable peers. A caller about
+    // to call a cluster running asks each node this; a roll or a swap does not.
+    if ready
+        && query.get("require").map(String::as_str) == Some("all")
+        && query.get("tables").map(String::as_str) == Some("served")
+        && let Some(engine) = s.engine()
+        && let Some(reason) = engine.tables_served()
+    {
+        ready = false;
+        detail["ready"] = serde_json::json!(false);
+        detail["reason"] = serde_json::json!(reason);
     }
     if ready {
         (StatusCode::OK, Json(detail)).into_response()
@@ -1367,6 +1456,35 @@ mod config_tests {
         let api = c.api.unwrap();
         assert_eq!(api.root_uri, "s3://walleye/prod");
         assert_eq!(api.bitr_url.as_deref(), Some("http://127.0.0.1:30080"));
+    }
+
+    /// A member list that names this node by a hostname does not decide
+    /// where peers reach it when it advertises an address: that address goes
+    /// in its lease, reachable the moment it listens.
+    #[test]
+    fn an_advertised_address_is_where_a_listed_node_answers() {
+        let c = Config::from_env_with(env(&[
+            ("WALLEYE_BUCKET", "walleye"),
+            ("WALLEYE_NODE_ID", "node-1"),
+            (
+                "WALLEYE_MEMBERS",
+                "node-0=http://a.vm.app.internal:8080,node-1=http://b.vm.app.internal:8080",
+            ),
+            ("WALLEYE_ADVERTISE_URL", "http://[fdaa::3]:8080"),
+        ]))
+        .unwrap();
+        let endpoints: Vec<(&str, &str)> = c
+            .members
+            .iter()
+            .map(|member| (member.id.as_str(), member.endpoint.as_str()))
+            .collect();
+        assert_eq!(
+            endpoints,
+            vec![
+                ("node-0", "http://a.vm.app.internal:8080"),
+                ("node-1", "http://[fdaa::3]:8080")
+            ]
+        );
     }
 
     #[test]

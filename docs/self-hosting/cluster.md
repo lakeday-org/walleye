@@ -82,7 +82,10 @@ them, each opening its share and replaying the write-ahead log from the
 surviving replicas before it serves. With the defaults a dead node's tables
 are served again within about 15 seconds. Until then a request for one of them
 is answered 503 with `Retry-After` and `x-walleye-route-error:
-owner-unreachable`, and nothing is written.
+owner-unreachable`, and nothing is written. A request that was already on its
+way to the node when it died may have been applied; it is answered 502 with
+`x-walleye-route-error: outcome-unknown`, never `owner-unreachable`, and a
+forwarding node does not send it again.
 
 A node that was not dead but cut off - paused, or unable to reach the bucket -
 stops acting as an owner when its own lease lapses, which by construction is
@@ -92,7 +95,14 @@ new owner's epoch.
 
 A node that is stopped hands its tables over instead: it flushes each one,
 releases it, and removes its lease, and a peer takes each table on its next
-request or within one sampling interval, whichever comes first.
+request or within one sampling interval, whichever comes first. It goes on
+answering, and forwarding to the new owners, until then and for a few seconds
+after. A node that starts publishes its lease only once it accepts connections,
+so no peer forwards to it before it can answer. A request that finds its
+table moving - a process that no longer holds it, or nobody holding it yet -
+was not applied anywhere, and is sent again, reading ownership afresh, for up
+to eight seconds before the caller is told. A graceful restart or a rolled
+upgrade refuses nothing.
 
 **A node that comes back catches up.** Its replica holds the log only as far
 as it got before it went down, and a replica counts towards a quorum only for
@@ -104,14 +114,16 @@ them - and on which every copy agrees, and reading back from the archive any ran
 the peers have already trimmed. A write that needs it in the meantime, because
 a second node is gone, brings it up to date first rather than failing.
 
-Copying alone would leave it one record short while writes continue, since the
-newest record is never yet known committed, and it would refuse every live
-append after. So when it refuses an append the others already carried, the
-writer's coordinator - the one that knows that append had its quorum - brings
-it level and offers it that append again, and from then on it takes live
-appends itself; it logs `lakeday.replica catch_up outcome=rejoined`. The
-replica logs `lakeday.replica catch_up outcome=complete` when it holds
-everything.
+Copying from its peers alone never finishes while writes continue: the newest
+records are never yet known committed to anyone but their writer, and every
+pass takes long enough for the writer to move on, so the replica would stay
+behind and refuse every live append. So when it refuses an append the others
+already carried, the writer's coordinator - the only one that knows where the
+tail is, and that each record it acknowledged had its quorum - sends it every
+record it is missing in one go, and from then on it takes live appends itself.
+It logs `lakeday.replica rejoin outcome=level`. The replica logs
+`lakeday.replica catch_up outcome=complete` when its own pass finds nothing
+left to copy.
 
 If the node died mid-append, its replica can hold a record that only it ever
 received, from a writer the next owner replaced. That record was never
@@ -124,7 +136,39 @@ Committed segments are archived to `LAKEDAY_REPLICA_ARCHIVE_BUCKET` under
 trimmed behind them. A restarted replica whose volume survived does not seed
 from the archive - it already knows every stream - so a boot line of
 `seed_from_archive streams=0` is expected there; the archive is read by
-catch-up, for trimmed ranges, and by a replica with an empty volume.
+catch-up, for trimmed ranges, by a table's recovery when it changes owner,
+and by a replica with an empty volume. Those reads fetch many small segments
+at once, so on an object store they cost a few round trips however much
+history has built up since a table last flushed.
+
+Each stream's archive has one head object, which every replica reads and
+rewrites on every pass. It names the newest segments only; older ones are
+moved into immutable index pages it points back through, so it stays a few
+kilobytes however long the stream lives, and a read that starts further back
+follows the pages. A pass archives a node's streams side by side rather than
+one after another. The coordinator writing a stream keeps its newest
+acknowledged records in memory to bring a member level quickly, and forgets
+the rest once the archive holds them.
+
+Stopping an instance deletes its volumes, and starting it seeds fresh
+replicas from the archive, so a replica that is stopping archives everything
+it holds committed before it exits; the node waits for that. A table's own
+manifest remembers the last log position it saw, and that is only a hint: if
+the log does not hold it - committed after the last archive pass on replicas
+whose volumes are gone - the next entry goes after the log's actual tail, and
+if the table's checkpoint is past that tail the log is moved to the
+checkpoint. No stop, start, hand-back or kill leaves a table that cannot be
+opened.
+
+When a table flushes, the log below its checkpoint is never read again: the
+next owner replays only what comes after it. The writer tells the replicas,
+and the archive lets that prefix go - the head records the release first,
+then the segments and index pages wholly inside it are deleted - so a bucket
+holds a table's unflushed history, not its lifetime. A member that was away
+past a released prefix is brought over it by its own archive pass, then
+caught up as usual. Claiming a table asks the log for its extent - where it
+begins and ends - rather than reading it from the start, so a claim costs the
+same for a table written for a year as for one written for a minute.
 
 Restoring a node that lost its disk is the seeding path above: it reads the
 archive, catches up from its peers, and rejoins owning nothing; the others
