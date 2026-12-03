@@ -135,7 +135,8 @@ pub use api::{DatasetMemWalExt, InitializeMemWalBuilder, validate_maintained_ind
 pub use index::MemIndexKind;
 pub use manifest::ShardManifestStore;
 pub use memtable::flush::{
-    CompactionResult, Compactor, MAX_COMPACTION_ROWS, OrphanSweep, PK_BLOOM_FILE,
+    CompactionResult, Compactor, MAX_COMPACTION_ROWS, OrphanSweep, OverlapVerification,
+    PK_BLOOM_FILE, PkOverlap,
 };
 pub use memtable::scanner::MemTableScanner;
 pub use scanner::{LsmDataSource, LsmGeneration, LsmScanner, ShardSnapshot};

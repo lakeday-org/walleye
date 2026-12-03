@@ -36,7 +36,7 @@ use datafusion::common::ToDFSchema;
 use datafusion::prelude::{Expr, SessionContext};
 use lance_core::{Error, Result};
 
-mod block_list;
+pub(crate) mod block_list;
 mod builder;
 mod collector;
 mod data_source;

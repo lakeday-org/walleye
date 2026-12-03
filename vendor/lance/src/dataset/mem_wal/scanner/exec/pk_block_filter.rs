@@ -338,6 +338,7 @@ mod tests {
         GenMembership::InMemory {
             index_store: Arc::new(index),
             max_visible_row,
+            bloom: None,
         }
     }
 

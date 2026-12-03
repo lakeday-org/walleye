@@ -1842,6 +1842,30 @@ impl BTreeIndex {
         Schema::new(vec![value_field, row_id_field])
     }
 
+    /// Every entry in the index in key order, as `[values, ids]` batches,
+    /// reading `read_ahead` pages ahead of the consumer. A caller merging
+    /// many indexes at once keeps this small, where [`Self::data_stream`]
+    /// reads as far ahead as the store allows.
+    pub async fn sorted_data_stream(&self, read_ahead: usize) -> Result<SendableRecordBatchStream> {
+        let lazy_reader = LazyIndexReader::new(self.store.clone(), self.ranges_to_files.clone());
+        let reader = lazy_reader.get().await?;
+        let schema = Arc::new(self.train_schema());
+        let batch_schema = schema.clone();
+        let batches = IndexReaderStream::new(reader, self.batch_size)
+            .await
+            .map(|fut| fut.map_err(DataFusionError::from))
+            .buffered(read_ahead.max(1))
+            .map(move |batch| {
+                let batch = batch?;
+                Ok(RecordBatch::try_new(
+                    batch_schema.clone(),
+                    vec![batch.column(0).clone(), batch.column(1).clone()],
+                )?)
+            })
+            .boxed();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
+    }
+
     /// Create a stream of all the data in the index, in the same format used to train the index
     async fn data_stream(&self) -> Result<SendableRecordBatchStream> {
         let lazy_reader = LazyIndexReader::new(self.store.clone(), self.ranges_to_files.clone());

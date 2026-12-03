@@ -80,6 +80,10 @@ pub struct CompactionResult {
     pub stages: Vec<(&'static str, std::time::Duration)>,
 }
 
+mod overlap;
+pub use overlap::{OverlapVerification, PK_FILTER_FILE, PK_OVERLAP_FILE, PkOverlap};
+pub(crate) use overlap::{generation_key, load_pk_overlap};
+
 /// A generation's exact key bloom: built from the rows it holds, sized to
 /// them, and hashed with [`compute_pk_hash`], as the scanner hashes the keys
 /// it checks. Only a bloom written under this name is trusted to say a key is
@@ -87,13 +91,39 @@ pub struct CompactionResult {
 /// hashes only some key types, so it cannot be.
 pub const PK_BLOOM_FILE: &str = "pk_bloom.bin";
 
-/// False-positive rate of [`PK_BLOOM_FILE`]: about ten bits a key.
-const PK_BLOOM_FPP: f64 = 0.01;
+/// False-positive rate of [`PK_BLOOM_FILE`]: about thirty bits a key.
+///
+/// A key the bloom admits is looked up in the generation's key index, which
+/// reads and decodes a whole index page. Deciding whether a new generation
+/// shares any key with the older ones probes every key against every older
+/// bloom, so at one in a hundred a flush would read most of every older
+/// index; at one in a hundred thousand it reads a few pages of each.
+const PK_BLOOM_FPP: f64 = 1e-5;
 
-/// An empty exact bloom for `rows` keys.
+/// Bits a key a bloom needs for [`PK_BLOOM_FPP`]. A split-block bloom sets
+/// eight bits in one 256-bit block per key, so its false-positive rate at
+/// `b` bits a key is about `(1 - e^(-8/b))^8`.
+fn pk_bloom_bits_per_key() -> f64 {
+    -8.0 / (1.0 - PK_BLOOM_FPP.powf(1.0 / 8.0)).ln()
+}
+
+/// Bits a key below which a generation's bloom is too weak to decide cheaply
+/// whether it shares keys with another: blooms written before
+/// [`PK_BLOOM_FPP`] was lowered have at most twenty.
+pub(crate) const PK_BLOOM_STRONG_BITS: f64 = 24.0;
+
+/// Whether `bloom`, holding `rows` keys, meets [`PK_BLOOM_STRONG_BITS`].
+pub(crate) fn pk_bloom_is_strong(bloom: &Sbbf, rows: u64) -> bool {
+    bloom.size_bytes() as f64 * 8.0 >= PK_BLOOM_STRONG_BITS * rows.max(1) as f64
+}
+
+/// An empty exact bloom for `rows` keys, sized to [`PK_BLOOM_FPP`] exactly
+/// rather than rounded up to a power of two, which would cost up to twice
+/// the memory for nothing a caller needs.
 pub(crate) fn empty_pk_bloom(rows: usize) -> Result<Sbbf> {
-    Sbbf::with_ndv_fpp(rows.max(1024) as u64, PK_BLOOM_FPP)
-        .map_err(|e| Error::io(format!("bloom filter: {e:?}")))
+    let bits = rows.max(1024) as f64 * pk_bloom_bits_per_key();
+    let blocks = (bits / 256.0).ceil() as usize;
+    Sbbf::new(&vec![0u8; blocks * 32]).map_err(|e| Error::io(format!("bloom filter: {e:?}")))
 }
 
 fn pk_bloom(batches: &[RecordBatch], pk_indices: &[usize], rows: usize) -> Result<Sbbf> {
@@ -214,6 +244,12 @@ impl Compactor {
         min_age: std::time::Duration,
     ) -> Result<OrphanSweep> {
         self.flusher.delete_orphan_generations(min_age).await
+    }
+
+    /// Record, for each generation without one, how many of its keys an
+    /// older generation also holds. See [`MemTableFlusher::verify_overlaps`].
+    pub async fn verify_overlaps(&self) -> Result<OverlapVerification> {
+        self.flusher.verify_overlaps(&self.pk_columns).await
     }
 
     pub async fn sstable_count(&self) -> Result<usize> {
@@ -1533,8 +1569,7 @@ impl MemTableFlusher {
             if has_pk {
                 registry.enable_pk_index(&pk_field_ids);
             }
-            let mut bloom = Sbbf::with_ndv_fpp(input_rows.max(8192), 0.00057)
-                .map_err(|e| Error::io(format!("bloom filter: {e:?}")))?;
+            let mut bloom = empty_pk_bloom(input_rows as usize)?;
             let pk_indices = pk_indices.clone();
             tokio::task::spawn_blocking(move || -> Result<Keys> {
                 let mut rows = 0usize;
@@ -1682,6 +1717,9 @@ impl MemTableFlusher {
                 self.write_generation_blooms(&gen_path, Some(&bloom), &bloom)
                     .await?;
                 stage("blooms");
+                if let Some(overlap) = self.merged_overlap(&merged, rows as u64).await? {
+                    self.write_merged_overlap(&gen_path, &uri, overlap).await?;
+                }
             }
         }
         // A merge's key index holds one allocation per row, up to

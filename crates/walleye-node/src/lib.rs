@@ -614,13 +614,15 @@ impl Service {
     }
 
     /// Return the memory of tables nobody is using, so a node whose budget is
-    /// full can still open a new one.
+    /// full can still open a new one, and keep merging and verifying the
+    /// generations of the tables that stay open.
     fn spawn_idle_sweeper(self: Arc<Self>) {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 if let Some(engine) = &self.engine {
                     engine.close_idle(IDLE_TABLE_TIMEOUT).await;
+                    engine.maintain().await;
                 }
             }
         });

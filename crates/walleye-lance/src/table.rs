@@ -1152,8 +1152,14 @@ impl crate::sql::SnapshotPlanSource for CapturedSnapshot {
         let mut scanner = self.scanner();
         if let Some(filter) = filter {
             scanner = scanner.filter(filter)?;
+        } else if let Some(rows) = scanner.count_from_records().await? {
+            return Ok(rows);
         }
         scanner.count_rows().await
+    }
+
+    async fn known_rows(&self) -> lance::Result<Option<u64>> {
+        self.scanner().count_from_records().await
     }
 }
 

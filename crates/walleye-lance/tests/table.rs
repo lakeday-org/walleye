@@ -811,3 +811,267 @@ async fn the_orphan_sweep_deletes_only_generations_nothing_names() {
         (0..15).chain(20..25).collect::<Vec<_>>()
     );
 }
+
+/// A generation's overlap record, read from its directory: live rows, rows an
+/// older generation also holds, delete markers, and whether a strong filter
+/// replaced its own bloom.
+fn overlap_record(root: &Path, generation: &str) -> Option<(u64, u64, u64, bool)> {
+    let path = walk(root).into_iter().find(|p| {
+        p.file_name().is_some_and(|n| n == "pk_overlap.bin")
+            && p.parent()
+                .and_then(|d| d.file_name())
+                .is_some_and(|d| d.to_string_lossy() == generation)
+    })?;
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(&bytes[..8], b"WLYPKOV1");
+    let word = |i: usize| u64::from_le_bytes(bytes[8 + i * 8..16 + i * 8].try_into().unwrap());
+    Some((word(0), word(1), word(2), bytes[32] == 1))
+}
+
+fn newest_values(batches: &[RecordBatch]) -> std::collections::BTreeMap<i64, String> {
+    let mut seen = std::collections::BTreeMap::new();
+    for b in batches {
+        let ids = b
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let vs = b
+            .column_by_name("v")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for i in 0..b.num_rows() {
+            assert!(
+                seen.insert(ids.value(i), vs.value(i).to_string()).is_none(),
+                "id {} once",
+                ids.value(i)
+            );
+        }
+    }
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlap_records_count_each_key_once_and_reads_stay_exact() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("tiers");
+    let storage = LanceStorageOptions::default();
+    let (mut table, schema) = keyed_table(d.path()).await;
+    // Five generations: the third rewrites 1000 of the first's keys, the
+    // fourth 500 of the second's, and the fifth shares nothing.
+    for (ids, v) in [
+        (0..3000, "a"),
+        (3000..6000, "b"),
+        (1000..2000, "c"),
+        (5500..6500, "d"),
+        (7000..8000, "e"),
+    ] {
+        flush_rows(&mut table, &schema, ids, v).await;
+    }
+    let generations = table.lsm_stats().await.unwrap().sstables;
+    assert_eq!(generations.len(), 5);
+    let expected = |id: i64| match id {
+        1000..2000 => "c",
+        5500..6500 => "d",
+        7000.. => "e",
+        3000.. => "b",
+        _ => "a",
+    };
+
+    // Generations written before strong blooms carry blooms too weak to
+    // probe. Give every one but the newest the weakest bloom that is still
+    // valid: one block with every bit set, which rules nothing out.
+    let mut weakened = 0;
+    for path in walk(&root) {
+        if path.file_name().is_none_or(|n| n != "pk_bloom.bin") {
+            continue;
+        }
+        let newest = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n.to_string_lossy() == generations[4].path);
+        if newest {
+            continue;
+        }
+        let mut bytes = std::fs::read(&path).unwrap()[..8].to_vec();
+        bytes.extend_from_slice(&[0xFF; 32]);
+        std::fs::write(&path, bytes).unwrap();
+        weakened += 1;
+    }
+    assert_eq!(weakened, 4);
+    // And one, like generations written before key indexes, has none: the
+    // ordered pass sorts its keys from its rows.
+    let index = walk(&root)
+        .into_iter()
+        .find_map(|p| {
+            let dir = p.parent()?;
+            (dir.file_name()? == "_pk_index"
+                && dir.parent()?.file_name()?.to_string_lossy() == generations[1].path)
+                .then(|| dir.to_path_buf())
+        })
+        .expect("the second generation has a key index");
+    std::fs::remove_dir_all(index).unwrap();
+    // Reopen so the weak blooms are read rather than the cached strong ones.
+    table.close().await.unwrap();
+    let (mut table, schema) = keyed_table(d.path()).await;
+
+    // Without records, counts and reads scan.
+    let before = newest_values(&table.scan(None, 100_000).await.unwrap());
+    assert_eq!(before.len(), 7500);
+
+    let compactor = table.compactor().unwrap();
+    let report = compactor.verify_overlaps().await.unwrap();
+    assert_eq!(report.ordered, 5, "weak blooms need the ordered pass");
+    assert_eq!(
+        report.filters, 4,
+        "each weak generation gets a strong filter"
+    );
+    assert_eq!(report.unverified, 0);
+    let records: Vec<_> = generations
+        .iter()
+        .map(|g| overlap_record(&root, &g.path).expect("every generation has a record"))
+        .collect();
+    assert_eq!(
+        records,
+        vec![
+            (3000, 0, 0, true),
+            (3000, 0, 0, true),
+            (1000, 1000, 0, true),
+            (1000, 500, 0, true),
+            (1000, 0, 0, false),
+        ]
+    );
+    assert_eq!(
+        compactor.verify_overlaps().await.unwrap(),
+        Default::default(),
+        "a second pass has nothing to record"
+    );
+
+    // Every key once, with its newest value, now that disjoint generations
+    // are skipped when older rows are checked for newer copies.
+    let after = newest_values(&table.scan(None, 100_000).await.unwrap());
+    assert_eq!(after, before);
+    for (id, v) in &after {
+        assert_eq!(v, expected(*id), "id {id}");
+    }
+    let snapshot = table.snapshot().await.unwrap();
+    assert_eq!(snapshot.count(&storage, None).await.unwrap(), 7500);
+    assert_eq!(
+        snapshot.count(&storage, Some("id < 1500")).await.unwrap(),
+        1500
+    );
+
+    // A memtable's keys have no record, so the count reads them.
+    table
+        .append(vec![
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(
+                        (0..10).chain(9000..9010).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(vec!["f"; 20])),
+                ],
+            )
+            .unwrap(),
+        ])
+        .await
+        .unwrap();
+    let snapshot = table.snapshot().await.unwrap();
+    assert_eq!(snapshot.count(&storage, None).await.unwrap(), 7510);
+
+    // Flushed, the new generation is probed against the now strong filters.
+    table.checkpoint().await.unwrap();
+    let report = compactor.verify_overlaps().await.unwrap();
+    assert_eq!(
+        (report.probed, report.ordered, report.unverified),
+        (1, 0, 0)
+    );
+    let newest = table.lsm_stats().await.unwrap().sstables;
+    let newest = newest.iter().max_by_key(|g| g.generation).unwrap();
+    assert_eq!(
+        overlap_record(&root, &newest.path),
+        Some((20, 10, 0, false))
+    );
+    let snapshot = table.snapshot().await.unwrap();
+    assert_eq!(snapshot.count(&storage, None).await.unwrap(), 7510);
+
+    // A merge works its record out from its inputs': every key the inputs
+    // shared with each other is gone, so the merged generation shares none.
+    let merged = compactor.compact(2).await.unwrap().expect("six merge");
+    assert_eq!(merged.rows, 7510);
+    let only = table.lsm_stats().await.unwrap().sstables;
+    assert_eq!(only.len(), 1);
+    assert_eq!(
+        overlap_record(&root, &only[0].path),
+        Some((7510, 0, 0, false))
+    );
+    let snapshot = table.snapshot().await.unwrap();
+    assert_eq!(snapshot.count(&storage, None).await.unwrap(), 7510);
+    let merged_rows = newest_values(&table.scan(None, 100_000).await.unwrap());
+    assert_eq!(merged_rows.len(), 7510);
+    for (id, v) in &merged_rows {
+        let want = if *id < 10 || *id >= 9000 {
+            "f"
+        } else {
+            expected(*id)
+        };
+        assert_eq!(v, want, "id {id}");
+    }
+
+    // SQL answers a plain count from the records, and anything that needs
+    // rows still reads them.
+    struct Fixed(walleye_lance::TableSnapshot, Arc<Schema>);
+    #[async_trait::async_trait]
+    impl walleye_lance::SnapshotSource for Fixed {
+        fn schema(&self) -> arrow_schema::SchemaRef {
+            self.1.clone()
+        }
+        async fn snapshot(&self) -> lance::Result<walleye_lance::TableSnapshot> {
+            Ok(self.0.clone())
+        }
+    }
+    let tables: Vec<(String, Arc<dyn walleye_lance::SnapshotSource>)> = vec![(
+        "tiers".into(),
+        Arc::new(Fixed(table.snapshot().await.unwrap(), schema.clone())),
+    )];
+    let single = |sql: &'static str| {
+        let tables = tables.clone();
+        let storage = storage.clone();
+        async move {
+            let batches = walleye_lance::query(&storage, &tables, sql).await.unwrap();
+            let column = batches[0].column(0);
+            arrow_array::cast::AsArray::as_primitive::<arrow_array::types::Int64Type>(
+                column.as_ref(),
+            )
+            .value(0)
+        }
+    };
+    assert_eq!(single("SELECT count(*) FROM tiers").await, 7510);
+    assert_eq!(single("SELECT count(1) AS n FROM tiers").await, 7510);
+    assert_eq!(
+        single("SELECT count(*) FROM tiers WHERE id >= 9000").await,
+        10
+    );
+    assert_eq!(single("SELECT count(v) FROM tiers").await, 7510);
+    assert_eq!(single("SELECT sum(1) FROM tiers").await, 7510);
+    let plan = walleye_lance::query(&storage, &tables, "EXPLAIN SELECT count(*) FROM tiers")
+        .await
+        .unwrap();
+    let text: String = plan
+        .iter()
+        .flat_map(|b| {
+            let plans = arrow_array::cast::AsArray::as_string::<i32>(b.column(1).as_ref());
+            (0..b.num_rows())
+                .map(|i| plans.value(i).to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        !text.contains("WalleyeStreamSnapshot"),
+        "a plain count reads no generation:\n{text}"
+    );
+}

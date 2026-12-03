@@ -55,6 +55,9 @@ fn jitter(stream: &str) -> u64 {
     hasher.finish()
 }
 const COMPACT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often an open table's generations are checked for missing overlap
+/// records. A check with nothing to record reads one manifest.
+const VERIFY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long a claim on a writer is worth having. A writer a peer fences sooner
 /// than this never got a turn: the epoch was taken off it before it had
 /// finished replaying the log behind it, which is what two eager writers do to
@@ -446,6 +449,10 @@ struct Stream {
     /// One automatic compaction in flight at a time, spaced by COMPACT_INTERVAL.
     compacting: std::sync::atomic::AtomicBool,
     last_compaction: Mutex<Option<Instant>>,
+    /// One overlap verification in flight at a time, spaced by
+    /// VERIFY_INTERVAL.
+    verifying: std::sync::atomic::AtomicBool,
+    last_verify: Mutex<Option<Instant>>,
     /// Next arrival number to hand out, once the stream's high-water mark is
     /// known. Unset until the first append after opening.
     seq: Mutex<Option<u64>>,
@@ -713,6 +720,14 @@ impl Stream {
             self.opened().await?.downgrade(),
             |table| table.as_ref().expect("initialized writer"),
         ))
+    }
+    /// The table if it is open, without opening it or counting as a use.
+    async fn current(&self) -> Option<RwLockReadGuard<'_, Table>> {
+        RwLockReadGuard::try_map(self.table.read().await, Option::as_ref).ok()
+    }
+    /// Whether background work holds this stream: it is busy, not idle.
+    fn maintaining(&self) -> bool {
+        self.compacting.load(Ordering::Acquire) || self.verifying.load(Ordering::Acquire)
     }
     /// The open table, held alone, opening it first if needed.
     async fn table(&self) -> Result<RwLockMappedWriteGuard<'_, Table>, Error> {
@@ -1074,6 +1089,8 @@ impl Engine {
                 resources: self.cache.resources.clone(),
                 lease: Mutex::new(None),
                 last_compaction: Mutex::new(None),
+                verifying: std::sync::atomic::AtomicBool::new(false),
+                last_verify: Mutex::new(None),
                 seq: Mutex::new(None),
                 prepared: Mutex::new(None),
                 claimed_at: Mutex::new(None),
@@ -2015,6 +2032,12 @@ impl Engine {
                 false,
             )
             .await;
+            // A merge that found work keeps its table open, so the next
+            // tick can merge again after writes stop; one that found nothing
+            // lets the table go idle.
+            if matches!(outcome, Ok(Some(_))) {
+                *stream.last_used.lock().await = Instant::now();
+            }
             *stream.last_compaction.lock().await = Some(Instant::now());
             stream.compacting.store(false, Ordering::Release);
             if let Err(error) = outcome {
@@ -2025,6 +2048,57 @@ impl Engine {
             }
         });
     }
+    /// Spawn one background overlap verification per table, recording for
+    /// each generation without one how many of its keys older generations
+    /// hold, so scans and counts can skip the generations that share none.
+    async fn maybe_verify(&self, stream: &Arc<Stream>) {
+        {
+            let last = stream.last_verify.lock().await;
+            if last.is_some_and(|t| t.elapsed() < VERIFY_INTERVAL) {
+                return;
+            }
+        }
+        if stream.verifying.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let stream = stream.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let outcome = verify_stream(&stream).await;
+            *stream.last_verify.lock().await = Some(Instant::now());
+            stream.verifying.store(false, Ordering::Release);
+            match outcome {
+                Ok(Some(report)) if report != Default::default() => eprintln!(
+                    "walleye.storage overlap stream={} probed={} ordered={} filters={} unverified={} elapsed_ms={}",
+                    stream.definition.name,
+                    report.probed,
+                    report.ordered,
+                    report.filters,
+                    report.unverified,
+                    started.elapsed().as_millis()
+                ),
+                Ok(_) => {}
+                Err(error) => eprintln!(
+                    "walleye.storage overlap stream={} outcome=error error={}",
+                    stream.definition.name, error
+                ),
+            }
+        });
+    }
+    /// Merge and verify every open table's generations, whether or not
+    /// anything is being written to it. Merges are otherwise started only by
+    /// appends, so a load that stops would leave its last generations
+    /// unmerged and unverified. Tables that are closed stay closed.
+    pub async fn maintain(&self) {
+        let streams: Vec<_> = self.streams.lock().await.values().cloned().collect();
+        for stream in streams {
+            if stream.current().await.is_none() {
+                continue;
+            }
+            self.maybe_compact(&stream).await;
+            self.maybe_verify(&stream).await;
+        }
+    }
     /// Close tables left untouched for `idle`, returning their memory to the
     /// budget so another table can open. A table is reopened on its next use,
     /// so this costs a reopen, never data: the memtable is checkpointed
@@ -2033,7 +2107,11 @@ impl Engine {
         let streams: Vec<_> = self.streams.lock().await.values().cloned().collect();
         let mut closed = 0;
         for stream in streams {
-            // Never wait: a stream in use is by definition not idle.
+            // Never wait: a stream in use is by definition not idle, and
+            // neither is one a merge or verification is working on.
+            if stream.maintaining() {
+                continue;
+            }
             let Ok(mut table) = stream.table.try_write() else {
                 continue;
             };
@@ -2713,7 +2791,12 @@ async fn compact_stream(
     required: bool,
 ) -> Result<Option<CompactionResult>, Error> {
     let (compactor, stats) = {
-        let table = stream.shared().await?;
+        // Background maintenance must not count as a use, or a table it
+        // finds nothing to do on would never close.
+        let table = match stream.current().await {
+            Some(table) => table,
+            None => stream.shared().await?,
+        };
         (table.compactor(), table.lsm_stats().await?)
     };
     let Some(compactor) = compactor else {
@@ -2811,6 +2894,45 @@ async fn compact_stream(
         }
     });
     Ok(Some(result))
+}
+/// Record overlaps for an open table's unverified generations. `None` when
+/// the table is closed, has no compactor, or the memory for the pass is not
+/// free now.
+async fn verify_stream(
+    stream: &Arc<Stream>,
+) -> Result<Option<walleye_lance::OverlapVerification>, Error> {
+    let (compactor, rows) = {
+        let Some(table) = stream.current().await else {
+            return Ok(None);
+        };
+        let rows: u64 = table
+            .lsm_stats()
+            .await?
+            .sstables
+            .iter()
+            .map(|s| s.rows)
+            .sum();
+        (table.compactor(), rows)
+    };
+    let Some(compactor) = compactor else {
+        return Ok(None);
+    };
+    // A pass over generations whose blooms are weak builds a strong one for
+    // each, about four bytes a key, held until the pass ends.
+    let _lease = match stream.resources.reserve_memory(
+        &format!("overlap verification of {}", stream.definition.name),
+        rows as usize * 4,
+    ) {
+        Ok(lease) => lease,
+        Err(error) => {
+            eprintln!(
+                "walleye.storage overlap stream={} outcome=deferred error={error}",
+                stream.definition.name
+            );
+            return Ok(None);
+        }
+    };
+    Ok(Some(compactor.verify_overlaps().await?))
 }
 /// Reorder and validate a client batch against the table schema, adding the
 /// hidden content-hash key when the table has one.
