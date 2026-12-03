@@ -270,6 +270,12 @@ pub struct ShardWriterConfig {
     /// Default: `None` (open by URI alone).
     pub store_params: Option<ObjectStoreParams>,
 
+    /// Store params a merge reads its input generations with, in place of
+    /// `store_params`. A host can point them at a store that does not keep
+    /// what it reads in its cache: the inputs are deleted once the merge
+    /// commits. Default: `None` (merges read like everything else).
+    pub merge_store_params: Option<ObjectStoreParams>,
+
     /// Session for those opens, injected alongside `store_params`.
     /// Default: `None`.
     pub session: Option<Arc<Session>>,
@@ -288,6 +294,7 @@ impl Default for ShardWriterConfig {
             shard_spec_id: 0,
             wal_backend: None,
             release_covered_wal: false,
+            merge_store_params: None,
             extra_index_configs: Vec::new(),
             durable_write: true,
             max_wal_buffer_size: 10 * 1024 * 1024, // 10MB
@@ -421,6 +428,12 @@ impl ShardWriterConfig {
     /// full WAL-only-mode contract. Defaults to `true`.
     pub fn with_enable_memtable(mut self, enable: bool) -> Self {
         self.enable_memtable = enable;
+        self
+    }
+
+    /// Read a merge's input generations with these store params.
+    pub fn with_merge_store_params(mut self, params: ObjectStoreParams) -> Self {
+        self.merge_store_params = Some(params);
         self
     }
 
@@ -1996,6 +2009,7 @@ impl ShardWriter {
             .with_wal_backend(wal_backend.clone())
             .with_warmer(config.warmer.clone())
             .with_storage_context(config.store_params.clone(), config.session.clone())
+            .with_merge_store_params(config.merge_store_params.clone())
             .with_manifest_cache(manifest_cache),
         );
 

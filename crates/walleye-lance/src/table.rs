@@ -621,6 +621,7 @@ impl Table {
             writer_config = writer_config.with_wal_backend(backend.clone());
         }
         writer_config.store_params = storage.object_store_params();
+        writer_config.merge_store_params = storage.merge_params();
         for spec in &config.vector_indexes {
             let field_id = dataset
                 .schema()

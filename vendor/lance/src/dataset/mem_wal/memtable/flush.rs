@@ -255,6 +255,9 @@ pub struct MemTableFlusher {
     /// own opens + writes. Used verbatim only for the base's own URI; generation
     /// URIs go through [`derived_store_params`]. `None` opens by URI alone.
     store_params: Option<ObjectStoreParams>,
+    /// Store params a merge reads its inputs with, when they differ from
+    /// `store_params`.
+    merge_store_params: Option<ObjectStoreParams>,
     /// Session for those opens, sharing the base's store registry. `None` opens
     /// with a fresh session.
     session: Option<Arc<Session>>,
@@ -281,6 +284,7 @@ impl MemTableFlusher {
             wal_backend: None,
             warmer: None,
             store_params: None,
+            merge_store_params: None,
             session: None,
             manifest_cache: None,
         }
@@ -324,6 +328,12 @@ impl MemTableFlusher {
     ) -> Self {
         self.store_params = store_params;
         self.session = session;
+        self
+    }
+
+    /// Read a merge's input generations with these store params.
+    pub fn with_merge_store_params(mut self, params: Option<ObjectStoreParams>) -> Self {
+        self.merge_store_params = params;
         self
     }
 
@@ -1464,7 +1474,11 @@ impl MemTableFlusher {
             pk_columns.to_vec(),
         )
         .project(&columns)?;
-        if let Some(params) = &self.store_params {
+        if let Some(params) = self
+            .merge_store_params
+            .as_ref()
+            .or(self.store_params.as_ref())
+        {
             scanner = scanner.with_store_params(derived_store_params(params));
         }
         if let Some(session) = &self.session {

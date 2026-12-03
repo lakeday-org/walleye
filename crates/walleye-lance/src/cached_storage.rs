@@ -64,21 +64,32 @@ impl CachedStorage {
             }
             None => (backend.clone(), None),
         };
+        // Merges read the generations they are about to replace. Through the
+        // same wrapper they would fill the cache with data deleted minutes
+        // later, evicting what queries read, and take every origin permit.
+        // They read through a wrapper of their own: hits are served, misses
+        // are left out, and their origin reads have a separate allowance.
+        let mut merge_params = params.clone();
+        merge_params.object_store_wrapper = Some(Arc::new(CacheWrapper {
+            backend: cache.clone(),
+            identity: identity.clone(),
+            permits: Arc::new(tokio::sync::Semaphore::new(MERGE_ORIGIN_READS)),
+            fill: false,
+        }));
         params.object_store_wrapper = Some(Arc::new(CacheWrapper {
             backend: cache.clone(),
             identity,
             permits: Arc::new(tokio::sync::Semaphore::new(ORIGIN_READS)),
+            fill: true,
         }));
         let session = Arc::new(Session::with_cache_backends(
             CacheSpec::Backend(cache.clone()),
             CacheSpec::Backend(cache),
             Arc::new(ObjectStoreRegistry::default()),
         ));
-        let storage = LanceStorageOptions::new(Some(params), session).with_query_runtime(
-            resources.runtime()?,
-            2,
-            Duration::from_secs(60),
-        );
+        let storage = LanceStorageOptions::new(Some(params), session)
+            .with_merge_params(merge_params)
+            .with_query_runtime(resources.runtime()?, 2, Duration::from_secs(60));
         Ok(Self {
             storage,
             backend,
@@ -93,12 +104,17 @@ impl CachedStorage {
 /// Enough reads in flight hide that latency; the bound is what keeps a burst
 /// from opening thousands of connections.
 const ORIGIN_READS: usize = 128;
+/// Origin reads in flight for merges, apart from [`ORIGIN_READS`], so a merge
+/// never queues a query behind its own reads.
+const MERGE_ORIGIN_READS: usize = 64;
 
 #[derive(Debug)]
 struct CacheWrapper {
     backend: Arc<dyn CacheBackend>,
     identity: String,
     permits: Arc<tokio::sync::Semaphore>,
+    /// Whether misses are stored in the cache.
+    fill: bool,
 }
 impl WrappingObjectStore for CacheWrapper {
     fn wrap(
@@ -106,18 +122,21 @@ impl WrappingObjectStore for CacheWrapper {
         prefix: &str,
         origin: Arc<dyn object_store::ObjectStore>,
     ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(
-            LanceCachedObjectStore::new(
-                Arc::new(walleye_cache::LanceReadLimiter::new(
-                    origin,
-                    self.permits.clone(),
-                )),
-                self.backend.clone(),
-                &format!("{}:{prefix}", self.identity),
-                64 * 1024,
-            )
-            .expect("fixed valid block size")
-            .with_immutable_lance_files(),
+        let store = LanceCachedObjectStore::new(
+            Arc::new(walleye_cache::LanceReadLimiter::new(
+                origin,
+                self.permits.clone(),
+            )),
+            self.backend.clone(),
+            &format!("{}:{prefix}", self.identity),
+            64 * 1024,
         )
+        .expect("fixed valid block size")
+        .with_immutable_lance_files();
+        Arc::new(if self.fill {
+            store
+        } else {
+            store.without_fill()
+        })
     }
 }

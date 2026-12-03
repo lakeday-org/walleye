@@ -496,3 +496,65 @@ async fn wal_entries_bypass_the_cache_with_one_plain_read() {
     );
     backend.close().await.expect("close");
 }
+
+#[tokio::test]
+async fn a_reader_without_fill_uses_cached_blocks_and_stores_none() {
+    let directory = tempdir().expect("directory");
+    let origin = Arc::new(Origin::default());
+    let path = Path::from("data/file.lance");
+    let expected = Bytes::from((0..16 * 4096).map(|i| (i % 241) as u8).collect::<Vec<_>>());
+    origin
+        .put(&path, expected.clone().into())
+        .await
+        .expect("put");
+    let backend = Arc::new(
+        LanceFoyerCacheBackend::new(&directory, 4 * 1024 * 1024, 16 * 1024 * 1024, "cache")
+            .await
+            .expect("backend"),
+    );
+    let filling = LanceCachedObjectStore::new(origin.clone(), backend.clone(), "binding-a", 4096)
+        .expect("store");
+    let passing = LanceCachedObjectStore::new(origin.clone(), backend.clone(), "binding-a", 4096)
+        .expect("store")
+        .without_fill();
+    // One block warmed by an ordinary reader.
+    filling.get_range(&path, 0..10).await.expect("warm");
+    let warm = origin.gets.load(Ordering::SeqCst);
+
+    // A lone cached block is served without the origin.
+    assert_eq!(
+        passing.get_range(&path, 0..10).await.expect("hit"),
+        expected.slice(0..10)
+    );
+    assert_eq!(origin.gets.load(Ordering::SeqCst), warm, "a hit is served");
+
+    // Misses, lone or in a run, come from the origin and are not kept.
+    for _ in 0..2 {
+        assert_eq!(
+            passing
+                .get_range(&path, 5000..5010)
+                .await
+                .expect("lone miss"),
+            expected.slice(5000..5010)
+        );
+        assert_eq!(
+            passing.get_range(&path, 100..60_000).await.expect("run"),
+            expected.slice(100..60_000)
+        );
+    }
+    let passed = origin.gets.load(Ordering::SeqCst);
+    assert!(passed > warm, "misses went to the origin");
+    assert_eq!(
+        filling
+            .get_range(&path, 5000..5010)
+            .await
+            .expect("still cold"),
+        expected.slice(5000..5010)
+    );
+    assert_eq!(
+        origin.gets.load(Ordering::SeqCst),
+        passed + 1,
+        "nothing the reader without fill fetched was stored"
+    );
+    backend.close().await.expect("close");
+}

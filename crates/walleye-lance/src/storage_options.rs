@@ -14,6 +14,8 @@ use std::{sync::Arc, time::Duration};
 #[derive(Clone, Debug)]
 pub struct LanceStorageOptions {
     params: Option<ObjectStoreParams>,
+    /// What a merge reads its inputs with, when that differs from `params`.
+    merge_params: Option<ObjectStoreParams>,
     session: Arc<Session>,
     query_runtime: Option<Arc<RuntimeEnv>>,
     query_partitions: usize,
@@ -32,6 +34,7 @@ impl LanceStorageOptions {
     pub fn new(params: Option<ObjectStoreParams>, session: Arc<Session>) -> Self {
         Self {
             params,
+            merge_params: None,
             session,
             query_runtime: None,
             query_partitions: 2,
@@ -86,6 +89,18 @@ impl LanceStorageOptions {
     /// Return the session shared by this storage capability's datasets.
     pub fn session(&self) -> Arc<Session> {
         Arc::clone(&self.session)
+    }
+
+    /// Read merge inputs with these params: the same credentials, a store
+    /// that leaves what it reads out of the cache.
+    pub fn with_merge_params(mut self, params: ObjectStoreParams) -> Self {
+        self.merge_params = Some(params);
+        self
+    }
+
+    /// The params a merge reads its inputs with, if they differ.
+    pub fn merge_params(&self) -> Option<ObjectStoreParams> {
+        self.merge_params.clone()
     }
 
     /// Supply the same origin wrapper and credentials to derived WAL stores.

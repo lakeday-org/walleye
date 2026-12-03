@@ -122,6 +122,10 @@ pub struct LanceCachedObjectStore {
     identity: Arc<str>,
     geometry: u64,
     immutable_lance_files: bool,
+    /// Whether a miss is stored. A reader whose data is about to be replaced,
+    /// like a merge reading the generations it rewrites, uses what is cached
+    /// but would only evict what queries need by filling it.
+    fill: bool,
     /// Versions pinned by one query, like its catalog snapshot and query plan.
     /// This state is never shared between query invocations or persisted.
     versions: Option<Versions>,
@@ -147,7 +151,14 @@ impl LanceCachedObjectStore {
             geometry: data_block_bytes as u64,
             versions: None,
             immutable_lance_files: false,
+            fill: true,
         })
+    }
+
+    /// Serve hits from the cache but leave misses out of it.
+    pub fn without_fill(mut self) -> Self {
+        self.fill = false;
+        self
     }
 
     /// Trust the host-owned Lance data/index naming contract across queries and restarts.
@@ -282,6 +293,7 @@ impl LanceCachedObjectStore {
         origin: Arc<dyn ObjectStore>,
         template: BlockKey,
         blocks: std::ops::Range<u64>,
+        fill: bool,
     ) -> Result<Vec<(u64, Bytes)>> {
         let geometry = template.geometry;
         let key = |number: u64| {
@@ -299,11 +311,12 @@ impl LanceCachedObjectStore {
         let missing: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].is_none()).collect();
         match missing.as_slice() {
             [] => {}
-            [only] => {
+            [only] if fill => {
                 let number = blocks.start + *only as u64;
                 parts[*only] = Some(Self::block(cache, origin, key(number)).await?);
             }
-            [head, .., tail] => {
+            [head, ..] => {
+                let tail = missing.last().expect("a non-empty run");
                 let from = (blocks.start + *head as u64) * geometry;
                 let to = template
                     .size
@@ -341,9 +354,11 @@ impl LanceCachedObjectStore {
                     let begin = (key.start - from) as usize;
                     let end = bytes.len().min(begin + geometry as usize);
                     let block = bytes.slice(begin..end);
-                    cache
-                        .insert_with_key(&key, Arc::new(Block(block.clone())))
-                        .await;
+                    if fill {
+                        cache
+                            .insert_with_key(&key, Arc::new(Block(block.clone())))
+                            .await;
+                    }
                     *part = Some(block);
                 }
             }
@@ -428,11 +443,18 @@ impl ObjectStore for LanceCachedObjectStore {
             };
             let cache = self.cache.clone();
             let origin = Arc::clone(&self.origin);
+            let fill = self.fill;
             let span = (FILL_SPAN_BYTES / geometry).max(1);
             stream::iter((first..last).step_by(span as usize))
                 .map(move |from| {
                     let blocks = from..(from + span).min(last);
-                    Self::span(cache.clone(), Arc::clone(&origin), template.clone(), blocks)
+                    Self::span(
+                        cache.clone(),
+                        Arc::clone(&origin),
+                        template.clone(),
+                        blocks,
+                        fill,
+                    )
                 })
                 .buffered(FILL_SPANS_IN_FLIGHT)
                 .map(move |filled| match filled {
