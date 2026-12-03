@@ -23,10 +23,10 @@
 //! - [`ScalarBackend`] for everything else: the original `OrderableScalarValue`
 //!   key (fat node, but handles arbitrary scalar types).
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow_array::types::*;
-use arrow_array::{Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::DataType;
 use datafusion::common::ScalarValue;
 use lance_core::{Error, Result};
@@ -419,6 +419,51 @@ impl FixedIntBackend {
         self.data_type.clone()
     }
 
+    fn training_columns(&self, batch_size: usize) -> Option<Result<Vec<(ArrayRef, Vec<u64>)>>> {
+        use arrow_array::builder::{Int64Builder, UInt64Builder};
+        let signed = match self.data_type {
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => true,
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => false,
+            // Dates have no lossless cast from a 64-bit integer; they take
+            // the general path.
+            _ => return None,
+        };
+        let nulls = self.null_positions.lock().unwrap().clone();
+        let data_type = self.data_type.clone();
+        let cast = move |array: ArrayRef| -> ArrayRef {
+            arrow_cast::cast(&array, &data_type).expect("an integer key casts back to its own type")
+        };
+        let keys = self.reader.iter();
+        let position = |k: &FixedKey| k.position;
+        Some(if signed {
+            chunked_training_columns(
+                &nulls,
+                keys,
+                batch_size,
+                Int64Builder::new,
+                |b: &mut Int64Builder, k: Option<&FixedKey>| {
+                    b.append_option(k.map(|k| decode_signed(k.enc)));
+                    Ok(())
+                },
+                position,
+                |mut b| cast(Arc::new(b.finish())),
+            )
+        } else {
+            chunked_training_columns(
+                &nulls,
+                keys,
+                batch_size,
+                UInt64Builder::new,
+                |b: &mut UInt64Builder, k: Option<&FixedKey>| {
+                    b.append_option(k.map(|k| k.enc));
+                    Ok(())
+                },
+                position,
+                |mut b| cast(Arc::new(b.finish())),
+            )
+        })
+    }
+
     fn snapshot(&self) -> Vec<(OrderableScalarValue, Vec<RowPosition>)> {
         let mut result: Vec<(OrderableScalarValue, Vec<RowPosition>)> = Vec::new();
 
@@ -584,6 +629,84 @@ impl BytesBackend {
 
     fn data_type(&self) -> DataType {
         self.data_type.clone()
+    }
+
+    fn training_columns(&self, batch_size: usize) -> Option<Result<Vec<(ArrayRef, Vec<u64>)>>> {
+        use arrow_array::builder::{
+            BinaryBuilder, FixedSizeBinaryBuilder, LargeBinaryBuilder, LargeStringBuilder,
+            StringBuilder,
+        };
+        let nulls = self.null_positions.lock().unwrap().clone();
+        let keys = self.reader.iter();
+        let position = |k: &BytesKey| k.position;
+        macro_rules! chunks {
+            ($builder:expr, $append:expr) => {
+                Some(chunked_training_columns(
+                    &nulls,
+                    keys,
+                    batch_size,
+                    $builder,
+                    $append,
+                    position,
+                    |mut b| Arc::new(b.finish()) as ArrayRef,
+                ))
+            };
+        }
+        match self.data_type {
+            DataType::Utf8 => chunks!(
+                StringBuilder::new,
+                |b: &mut StringBuilder, k: Option<&BytesKey>| {
+                    match k {
+                        Some(k) => b.append_value(String::from_utf8_lossy(k.bytes.as_slice())),
+                        None => b.append_null(),
+                    }
+                    Ok(())
+                }
+            ),
+            DataType::LargeUtf8 => chunks!(
+                LargeStringBuilder::new,
+                |b: &mut LargeStringBuilder, k: Option<&BytesKey>| {
+                    match k {
+                        Some(k) => b.append_value(String::from_utf8_lossy(k.bytes.as_slice())),
+                        None => b.append_null(),
+                    }
+                    Ok(())
+                }
+            ),
+            DataType::Binary => chunks!(
+                BinaryBuilder::new,
+                |b: &mut BinaryBuilder, k: Option<&BytesKey>| {
+                    match k {
+                        Some(k) => b.append_value(k.bytes.as_slice()),
+                        None => b.append_null(),
+                    }
+                    Ok(())
+                }
+            ),
+            DataType::LargeBinary => chunks!(
+                LargeBinaryBuilder::new,
+                |b: &mut LargeBinaryBuilder, k: Option<&BytesKey>| {
+                    match k {
+                        Some(k) => b.append_value(k.bytes.as_slice()),
+                        None => b.append_null(),
+                    }
+                    Ok(())
+                }
+            ),
+            DataType::FixedSizeBinary(n) => chunks!(
+                move || FixedSizeBinaryBuilder::new(n),
+                |b: &mut FixedSizeBinaryBuilder, k: Option<&BytesKey>| {
+                    match k {
+                        Some(k) => b
+                            .append_value(k.bytes.as_slice())
+                            .map_err(|e| Error::io(format!("training batch: {e}")))?,
+                        None => b.append_null(),
+                    }
+                    Ok(())
+                }
+            ),
+            _ => None,
+        }
     }
 
     fn snapshot(&self) -> Vec<(OrderableScalarValue, Vec<RowPosition>)> {
@@ -848,6 +971,61 @@ impl Backend {
             Self::Scalar(b) => b.snapshot(),
         }
     }
+
+    /// Every `(value, position)` in sorted order as Arrow arrays of at most
+    /// `batch_size` rows, built without a `ScalarValue` per key. `None` for a
+    /// backend or type with no such path.
+    fn training_columns(&self, batch_size: usize) -> Option<Result<Vec<(ArrayRef, Vec<u64>)>>> {
+        match self {
+            Self::FixedInt(b) => b.training_columns(batch_size),
+            Self::Bytes(b) => b.training_columns(batch_size),
+            Self::Scalar(_) => None,
+        }
+    }
+}
+
+/// Split `(value, position)` pairs, nulls first and then in key order, into
+/// arrays of at most `batch_size` rows. `push` appends one key to the open
+/// builder, `finish` turns the builder into an array.
+fn chunked_training_columns<'k, K: 'k, B>(
+    nulls: &[RowPosition],
+    keys: impl Iterator<Item = &'k K>,
+    batch_size: usize,
+    mut builder: impl FnMut() -> B,
+    mut push: impl FnMut(&mut B, Option<&K>) -> Result<()>,
+    position: impl Fn(&K) -> RowPosition,
+    mut finish: impl FnMut(B) -> ArrayRef,
+) -> Result<Vec<(ArrayRef, Vec<u64>)>> {
+    let batch_size = batch_size.max(1);
+    let mut out = Vec::new();
+    let mut open = builder();
+    let mut positions: Vec<u64> = Vec::with_capacity(batch_size);
+    let mut nulls = nulls.to_vec();
+    nulls.sort_unstable();
+    for null in nulls {
+        push(&mut open, None)?;
+        positions.push(null);
+        if positions.len() == batch_size {
+            out.push((
+                finish(std::mem::replace(&mut open, builder())),
+                std::mem::take(&mut positions),
+            ));
+        }
+    }
+    for key in keys {
+        push(&mut open, Some(key))?;
+        positions.push(position(key));
+        if positions.len() == batch_size {
+            out.push((
+                finish(std::mem::replace(&mut open, builder())),
+                std::mem::take(&mut positions),
+            ));
+        }
+    }
+    if !positions.is_empty() {
+        out.push((finish(open), positions));
+    }
+    Ok(out)
 }
 
 /// In-memory BTree index for scalar fields.
@@ -966,6 +1144,31 @@ impl BTreeMemIndex {
         use lance_index::scalar::registry::VALUE_COLUMN_NAME;
         use std::sync::Arc;
 
+        if let Some(columns) = self
+            .backend
+            .get()
+            .and_then(|b| b.training_columns(batch_size))
+        {
+            let columns = columns?;
+            let Some((first, _)) = columns.first() else {
+                return Ok(vec![]);
+            };
+            let schema = Arc::new(Schema::new(vec![
+                Field::new(VALUE_COLUMN_NAME, first.data_type().clone(), true),
+                Field::new(ROW_ID, DataType::UInt64, false),
+            ]));
+            return columns
+                .into_iter()
+                .map(|(values, positions)| {
+                    RecordBatch::try_new(
+                        schema.clone(),
+                        vec![values, Arc::new(arrow_array::UInt64Array::from(positions))],
+                    )
+                    .map_err(|e| Error::io(format!("Failed to create training batch: {}", e)))
+                })
+                .collect();
+        }
+
         let snapshot = self.snapshot();
         if snapshot.is_empty() {
             return Ok(vec![]);
@@ -1052,6 +1255,117 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    /// The training batches built straight from the skiplist must equal the
+    /// ones the general path builds from a snapshot: same values, same
+    /// positions, same order, nulls first, and the same batch boundaries.
+    #[test]
+    fn training_batches_match_the_snapshot_for_every_fast_type() {
+        use arrow_array::{
+            ArrayRef, BinaryArray, FixedSizeBinaryArray, Int8Array, LargeStringArray, UInt64Array,
+        };
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![
+                Some("pear"),
+                None,
+                Some("apple"),
+                Some("pear"),
+                Some(""),
+                None,
+                Some("fig"),
+            ])),
+            Arc::new(LargeStringArray::from(vec![
+                Some("b"),
+                Some("a"),
+                None,
+                Some("b"),
+            ])),
+            Arc::new(BinaryArray::from(vec![
+                Some(&b"\x00\xff"[..]),
+                None,
+                Some(&b"\x00"[..]),
+                Some(&b"\x00\xff"[..]),
+            ])),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                    vec![Some(vec![2u8, 1]), None, Some(vec![1, 9]), Some(vec![2, 1])].into_iter(),
+                    2,
+                )
+                .unwrap(),
+            ),
+            Arc::new(Int64Array::from(vec![
+                Some(5),
+                Some(-3),
+                None,
+                Some(i64::MIN),
+                Some(5),
+                Some(0),
+            ])),
+            Arc::new(Int8Array::from(vec![Some(-1), Some(7), None, Some(-128)])),
+            Arc::new(UInt64Array::from(vec![
+                Some(u64::MAX),
+                Some(0),
+                None,
+                Some(9),
+            ])),
+            Arc::new(UInt32Array::from(vec![Some(3), Some(3), Some(1)])),
+        ];
+        for column in columns {
+            let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+                "k",
+                column.data_type().clone(),
+                true,
+            )]));
+            let batch = RecordBatch::try_new(schema, vec![column.clone()]).unwrap();
+            let index = BTreeMemIndex::new(0, "k".to_string());
+            index.insert(&batch, 0).unwrap();
+            index.insert(&batch, 100).unwrap();
+            for batch_size in [1, 3, 8192] {
+                let mut values = Vec::new();
+                let mut positions = Vec::new();
+                for (value, at) in index.snapshot() {
+                    for position in at {
+                        values.push(value.0.clone());
+                        positions.push(position);
+                    }
+                }
+                let fast = index.to_training_batches(batch_size).unwrap();
+                assert_eq!(
+                    fast.iter().map(|b| b.num_rows()).collect::<Vec<_>>(),
+                    positions
+                        .chunks(batch_size)
+                        .map(|c| c.len())
+                        .collect::<Vec<_>>(),
+                    "{:?} batch boundaries at {batch_size}",
+                    column.data_type()
+                );
+                let mut row = 0;
+                for b in &fast {
+                    assert_eq!(b.column(0).data_type(), column.data_type());
+                    let expected =
+                        ScalarValue::iter_to_array(values[row..row + b.num_rows()].iter().cloned())
+                            .unwrap();
+                    assert_eq!(
+                        b.column(0).as_ref(),
+                        expected.as_ref(),
+                        "{:?}",
+                        column.data_type()
+                    );
+                    assert_eq!(
+                        b.column(1)
+                            .as_any()
+                            .downcast_ref::<UInt64Array>()
+                            .unwrap()
+                            .values()
+                            .to_vec(),
+                        positions[row..row + b.num_rows()].to_vec()
+                    );
+                    row += b.num_rows();
+                }
+                assert_eq!(row, positions.len());
+            }
+        }
     }
 
     #[test]
