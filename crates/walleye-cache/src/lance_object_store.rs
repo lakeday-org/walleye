@@ -743,7 +743,8 @@ fn generation_file(parts: &[&str]) -> bool {
     generation_dir
         && matches!(
             rest,
-            ["pk_bloom.bin" | "bloom_filter.bin"] | ["_pk_index", _]
+            ["pk_bloom.bin" | "bloom_filter.bin" | "pk_filter.bin" | "pk_overlap.bin"]
+                | ["_pk_index", _]
         )
 }
 

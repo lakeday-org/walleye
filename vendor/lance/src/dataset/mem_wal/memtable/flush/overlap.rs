@@ -229,6 +229,9 @@ impl Generation {
 /// Batches the probe holds at once, each probed on a blocking thread.
 const PROBE_BATCHES_IN_FLIGHT: usize = 8;
 
+/// Key index lookups one probed batch confirms at once.
+const PROBE_LOOKUPS_IN_FLIGHT: usize = 32;
+
 /// Pages each key index reads ahead of the ordered pass. The pass holds one
 /// stream per generation, so this is kept small.
 const ORDERED_READ_AHEAD: usize = 2;
@@ -662,9 +665,12 @@ async fn probe_overlap(
                 })
                 .await
                 .map_err(|e| Error::io(format!("overlap probe: {e}")))?;
-                let mut found = vec![false; batch.num_rows()];
+                // A bloom's false positives are confirmed in that generation's
+                // key index, a read of the store per generation with any.
+                // Confirmed together, they cost one round trip, not one per
+                // generation in turn.
+                let mut lookups = Vec::new();
                 for (membership, rows) in older.iter().zip(candidates) {
-                    let rows: Vec<usize> = rows.into_iter().filter(|&row| !found[row]).collect();
                     if rows.is_empty() {
                         continue;
                     }
@@ -683,10 +689,22 @@ async fn probe_overlap(
                             on_disk_pk_key(&values)
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    for (row, present) in rows.iter().zip(membership.contains_keys(&keys).await?) {
-                        if present {
-                            found[*row] = true;
-                        }
+                    lookups.push(async move {
+                        let present = membership.contains_keys(&keys).await?;
+                        Ok::<_, Error>(
+                            rows.into_iter()
+                                .zip(present)
+                                .filter_map(|(row, present)| present.then_some(row))
+                                .collect::<Vec<usize>>(),
+                        )
+                    });
+                }
+                let mut found = vec![false; batch.num_rows()];
+                let mut confirmed =
+                    futures::stream::iter(lookups).buffer_unordered(PROBE_LOOKUPS_IN_FLIGHT);
+                while let Some(rows) = confirmed.try_next().await? {
+                    for row in rows {
+                        found[row] = true;
                     }
                 }
                 let tombstones = if has_tombstone {

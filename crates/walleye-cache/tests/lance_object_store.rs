@@ -602,7 +602,12 @@ async fn written_generation_files_are_read_from_the_cache() {
     }
     upload.complete().await.expect("complete");
 
-    for (path, expected) in [(&bloom, &small), (&index, &large)] {
+    // The overlap verifier's records and filters are written once too.
+    let record = Path::from(format!("{generation}/pk_overlap.bin"));
+    let tiny = content(3, 33);
+    store.put(&record, tiny.clone().into()).await.expect("put");
+
+    for (path, expected) in [(&bloom, &small), (&index, &large), (&record, &tiny)] {
         assert_eq!(
             &store
                 .get(path)
@@ -613,13 +618,17 @@ async fn written_generation_files_are_read_from_the_cache() {
                 .expect("body"),
             expected
         );
+        let range = 4000.min(expected.len() / 2)..9000.min(expected.len());
         assert_eq!(
-            &store.get_range(path, 4000..9000).await.expect("range"),
-            &expected.slice(4000..9000)
+            &store
+                .get_range(path, range.start as u64..range.end as u64)
+                .await
+                .expect("range"),
+            &expected.slice(range)
         );
     }
     assert_eq!(origin.gets.load(Ordering::SeqCst), 0, "no data GET");
-    assert_eq!(origin.heads.load(Ordering::SeqCst), 2, "one HEAD per file");
+    assert_eq!(origin.heads.load(Ordering::SeqCst), 3, "one HEAD per file");
 
     // A file that may be rewritten is not stored on write.
     let manifest = Path::from(format!("{generation}/_versions/1.manifest"));
