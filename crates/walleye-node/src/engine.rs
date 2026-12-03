@@ -58,6 +58,10 @@ const COMPACT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10)
 /// How often an open table's generations are checked for missing overlap
 /// records. A check with nothing to record reads one manifest.
 const VERIFY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a memtable goes without an append before it is flushed. Its rows
+/// are durable in the WAL either way; as a generation they get an overlap
+/// record, and a count need not read them.
+const IDLE_FLUSH: std::time::Duration = std::time::Duration::from_secs(120);
 /// How long a claim on a writer is worth having. A writer a peer fences sooner
 /// than this never got a turn: the epoch was taken off it before it had
 /// finished replaying the log behind it, which is what two eager writers do to
@@ -453,6 +457,9 @@ struct Stream {
     /// VERIFY_INTERVAL.
     verifying: std::sync::atomic::AtomicBool,
     last_verify: Mutex<Option<Instant>>,
+    /// When rows were last appended, until the memtable holding them is
+    /// sealed by [`Engine::maintain`].
+    last_append: std::sync::Mutex<Option<Instant>>,
     /// Next arrival number to hand out, once the stream's high-water mark is
     /// known. Unset until the first append after opening.
     seq: Mutex<Option<u64>>,
@@ -724,6 +731,12 @@ impl Stream {
     /// The table if it is open, without opening it or counting as a use.
     async fn current(&self) -> Option<RwLockReadGuard<'_, Table>> {
         RwLockReadGuard::try_map(self.table.read().await, Option::as_ref).ok()
+    }
+    fn appended(&self) {
+        *self
+            .last_append
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
     }
     /// Whether background work holds this stream: it is busy, not idle.
     fn maintaining(&self) -> bool {
@@ -1091,6 +1104,7 @@ impl Engine {
                 last_compaction: Mutex::new(None),
                 verifying: std::sync::atomic::AtomicBool::new(false),
                 last_verify: Mutex::new(None),
+                last_append: std::sync::Mutex::new(None),
                 seq: Mutex::new(None),
                 prepared: Mutex::new(None),
                 claimed_at: Mutex::new(None),
@@ -1900,12 +1914,14 @@ impl Engine {
                     close_writer_at(stream, epoch).await;
                     return Err(Box::new(StaleOwner(stream.definition.name.clone())));
                 }
+                stream.appended();
                 Ok(true)
             }
             // A fenced writer persisted none of these rows; reclaim it and
             // write them again, as any append does.
             Err(error) if walleye_lance::writer_fence_reason(&*error).is_some() => {
                 self.append_prepared(stream, prepared).await?;
+                stream.appended();
                 Ok(true)
             }
             Err(error) => Err(error),
@@ -2095,6 +2111,7 @@ impl Engine {
             if stream.current().await.is_none() {
                 continue;
             }
+            maybe_flush_idle(&stream).await;
             self.maybe_compact(&stream).await;
             self.maybe_verify(&stream).await;
         }
@@ -2901,6 +2918,59 @@ async fn compact_stream(
         }
     });
     Ok(Some(result))
+}
+/// Flush the memtable of an open table nothing has appended to for
+/// [`IDLE_FLUSH`], without counting as a use of the table.
+async fn maybe_flush_idle(stream: &Arc<Stream>) {
+    {
+        let last = stream
+            .last_append
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !last.is_some_and(|t| t.elapsed() >= IDLE_FLUSH) {
+            return;
+        }
+    }
+    // Freezing holds the writer alone; anything using it now is not idle.
+    let Ok(table) = stream.table.try_write() else {
+        return;
+    };
+    let Some(table) = table.as_ref() else {
+        return;
+    };
+    let sealed = table.seal().await;
+    drop(table);
+    // An append between the check and the seal landed in the memtable just
+    // sealed or in the next one, which its own timestamp covers.
+    {
+        let mut last = stream
+            .last_append
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|t| t.elapsed() >= IDLE_FLUSH) {
+            *last = None;
+        }
+    }
+    let name = stream.definition.name.clone();
+    match sealed {
+        Ok(sealed) => {
+            tokio::spawn(async move {
+                let started = Instant::now();
+                match sealed.flushed().await {
+                    Ok(()) => eprintln!(
+                        "walleye.storage idle_flush stream={name} elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    ),
+                    Err(error) => eprintln!(
+                        "walleye.storage idle_flush stream={name} outcome=error error={error}"
+                    ),
+                }
+            });
+        }
+        Err(error) => {
+            eprintln!("walleye.storage idle_flush stream={name} outcome=error error={error}")
+        }
+    }
 }
 /// Record overlaps for an open table's unverified generations. `None` when
 /// the table is closed, has no compactor, or the memory for the pass is not
