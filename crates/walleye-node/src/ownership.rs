@@ -546,18 +546,32 @@ impl Ownership {
     pub async fn renew_forever(&self) {
         let mut stalled = false;
         loop {
-            if self.serving() {
+            let issued = Instant::now();
+            let renewed = if self.serving() {
                 stalled = false;
-                self.renew().await;
-            } else if !stalled {
-                stalled = true;
-                eprintln!(
-                    "walleye.ownership renew node={} outcome=withheld reason=serving_runtime_stalled",
-                    self.node()
-                );
-            }
+                self.renew().await
+            } else {
+                if !stalled {
+                    stalled = true;
+                    eprintln!(
+                        "walleye.ownership renew node={} outcome=withheld reason=serving_runtime_stalled",
+                        self.node()
+                    );
+                }
+                false
+            };
+            // A renewal that counted is next due a third of a lifetime after
+            // it went out. One that did not is retried almost at once: the
+            // lifetime is still running down from the last one that counted,
+            // and waiting a full interval after a late write leaves too
+            // little of it for the next write to land in.
+            let wait = if renewed {
+                self.config.renew_every().saturating_sub(issued.elapsed())
+            } else {
+                self.config.renew_every() / 8
+            };
             tokio::select! {
-                _ = tokio::time::sleep(self.config.renew_every()) => {}
+                _ = tokio::time::sleep(wait) => {}
                 _ = self.renew_now.notified() => {}
             }
         }
