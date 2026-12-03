@@ -19,7 +19,10 @@ One market day at a time, oldest first:
   4. the local file is deleted and the day is recorded as finished.
 
 A day already in the archive is read from there instead of the provider. A
-rerun skips finished days, and a day that is loaded twice is stored once.
+day whose inserts fail, as they do while the node restarts, is loaded again a
+minute later, up to five times. Days that still fail are listed at the end,
+and the run exits non-zero. A rerun skips finished days, and a day that is
+loaded twice is stored once.
 """
 
 from __future__ import annotations
@@ -47,6 +50,10 @@ from walleye_load import TableSink  # noqa: E402
 
 API = "https://api.unusualwhales.com/api/option-trades/full-tape/"
 EARLIEST = date(2024, 1, 4)
+# Tries per day, and the wait between them: long enough for a node to restart
+# and take its tables back.
+DAY_ATTEMPTS = 5
+RETRY_WAIT = 60
 TABLE = "uw_option_trades"
 WORK = Path(os.environ.get("UW_BACKFILL_STATE", Path.home() / "data" / "walleye-backfill"))
 
@@ -239,15 +246,35 @@ def main() -> int:
         if path is None:
             log(f"{day}: no tape (holiday)")
         else:
-            load(day, path, sink, a.inflight)
+            # A node restart fails the inserts in flight. Loading the day
+            # again is safe, since rows are keyed and stored once, so retry
+            # it rather than leave it half loaded.
+            for attempt in range(1, DAY_ATTEMPTS + 1):
+                try:
+                    load(day, path, sink, a.inflight)
+                    break
+                except Exception as error:
+                    if attempt == DAY_ATTEMPTS:
+                        raise
+                    log(f"{day}: attempt {attempt} failed ({error!r}); retrying in {RETRY_WAIT}s")
+                    time.sleep(RETRY_WAIT)
             if not a.keep_local:
                 path.unlink()
         with lock, state.open("a") as s:
             s.write(day.isoformat() + "\n")
 
+    # Report every day that failed, as it fails. Raising from the first one
+    # would wait for every remaining day and then name only that one.
+    failed = []
     with ThreadPoolExecutor(a.days) as pool:
-        for f in as_completed([pool.submit(one, d) for d in days]):
-            f.result()
+        futures = {pool.submit(one, d): d for d in days}
+        for f in as_completed(futures):
+            if f.exception() is not None:
+                failed.append(futures[f])
+                log(f"{futures[f]}: failed after {DAY_ATTEMPTS} attempts: {f.exception()!r}")
+    if failed:
+        log(f"{len(failed)} days failed; rerun to load them: {', '.join(map(str, sorted(failed)))}")
+        return 1
     return 0
 
 
