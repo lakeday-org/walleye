@@ -18,8 +18,9 @@ One market day at a time, oldest first:
      several days loading side by side;
   4. the local file is deleted and the day is recorded as finished.
 
-A day already in the archive is read from there instead of the provider. A
-day whose inserts fail, as they do while the node restarts, is loaded again a
+A day already in the archive is read from there instead of the provider; a
+stored copy that fails its CRC is downloaded again and replaces the archived
+one. A day whose inserts fail, as they do while the node restarts, is loaded again a
 minute later, up to five times. Days that still fail are listed at the end,
 and the run exits non-zero. A rerun skips finished days, and a day that is
 loaded twice is stored once.
@@ -112,17 +113,22 @@ def archived(archive: str, day: date) -> bool:
                           capture_output=True).returncode == 0
 
 
-def fetch(day: date, archive: str) -> Path | None:
-    """The day's ZIP on local disk, from the archive if it is there, else the provider."""
+def fetch(day: date, archive: str, fresh: bool = False) -> Path | None:
+    """The day's ZIP on local disk, from the archive if it is there, else the provider.
+
+    `fresh` skips both stored copies and downloads the day again, replacing the
+    archived one."""
     path = WORK / "tape" / f"{day}.zip"
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
+    if fresh:
+        path.unlink(missing_ok=True)
+    elif path.exists():
         if not archived(archive, day):
             subprocess.run(["aws", "s3", "cp", str(path), f"{archive}/{day}.zip", "--only-show-errors",
                             "--endpoint-url", os.environ["AWS_ENDPOINT"]], check=True)
         return path
     part = path.with_suffix(".part")
-    if archived(archive, day):
+    if not fresh and archived(archive, day):
         subprocess.run(["aws", "s3", "cp", f"{archive}/{day}.zip", str(part), "--only-show-errors",
                         "--endpoint-url", os.environ["AWS_ENDPOINT"]], check=True)
     else:
@@ -253,6 +259,15 @@ def main() -> int:
                 try:
                     load(day, path, sink, a.inflight)
                     break
+                except zipfile.BadZipFile as error:
+                    # A stored copy that fails its CRC fails the same way on
+                    # every retry, so the day is downloaded again.
+                    if attempt == DAY_ATTEMPTS:
+                        raise
+                    log(f"{day}: attempt {attempt} read a corrupt file ({error}); downloading it again")
+                    path = fetch(day, a.archive, fresh=True)
+                    if path is None:
+                        raise RuntimeError(f"{day}: provider no longer offers this day") from error
                 except Exception as error:
                     if attempt == DAY_ATTEMPTS:
                         raise
