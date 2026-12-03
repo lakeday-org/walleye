@@ -2291,7 +2291,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2405,7 +2405,7 @@ dependencies = [
 [[package]]
 name = "foyer"
 version = "0.22.3"
-source = "git+https://github.com/lakeday-org/foyer?rev=799c9768a0a5d0b92488bb1d5c0147ff8892d865#799c9768a0a5d0b92488bb1d5c0147ff8892d865"
+source = "git+https://github.com/lakeday-org/foyer?rev=eb8076521a915a51662814466184e2d4fa76d4a6#eb8076521a915a51662814466184e2d4fa76d4a6"
 dependencies = [
  "anyhow",
  "equivalent",
@@ -2424,7 +2424,7 @@ dependencies = [
 [[package]]
 name = "foyer-common"
 version = "0.22.3"
-source = "git+https://github.com/lakeday-org/foyer?rev=799c9768a0a5d0b92488bb1d5c0147ff8892d865#799c9768a0a5d0b92488bb1d5c0147ff8892d865"
+source = "git+https://github.com/lakeday-org/foyer?rev=eb8076521a915a51662814466184e2d4fa76d4a6#eb8076521a915a51662814466184e2d4fa76d4a6"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2448,7 +2448,7 @@ dependencies = [
 [[package]]
 name = "foyer-memory"
 version = "0.22.3"
-source = "git+https://github.com/lakeday-org/foyer?rev=799c9768a0a5d0b92488bb1d5c0147ff8892d865#799c9768a0a5d0b92488bb1d5c0147ff8892d865"
+source = "git+https://github.com/lakeday-org/foyer?rev=eb8076521a915a51662814466184e2d4fa76d4a6#eb8076521a915a51662814466184e2d4fa76d4a6"
 dependencies = [
  "anyhow",
  "bitflags 2.13.1",
@@ -2472,7 +2472,7 @@ dependencies = [
 [[package]]
 name = "foyer-storage"
 version = "0.22.3"
-source = "git+https://github.com/lakeday-org/foyer?rev=799c9768a0a5d0b92488bb1d5c0147ff8892d865#799c9768a0a5d0b92488bb1d5c0147ff8892d865"
+source = "git+https://github.com/lakeday-org/foyer?rev=eb8076521a915a51662814466184e2d4fa76d4a6#eb8076521a915a51662814466184e2d4fa76d4a6"
 dependencies = [
  "allocator-api2",
  "anyhow",
@@ -2503,7 +2503,7 @@ dependencies = [
 [[package]]
 name = "foyer-tokio"
 version = "0.22.3"
-source = "git+https://github.com/lakeday-org/foyer?rev=799c9768a0a5d0b92488bb1d5c0147ff8892d865#799c9768a0a5d0b92488bb1d5c0147ff8892d865"
+source = "git+https://github.com/lakeday-org/foyer?rev=eb8076521a915a51662814466184e2d4fa76d4a6#eb8076521a915a51662814466184e2d4fa76d4a6"
 dependencies = [
  "tokio",
 ]
@@ -4917,7 +4917,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "log",
  "multimap",
  "petgraph",
@@ -4936,7 +4936,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5037,7 +5037,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5472,7 +5472,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5485,7 +5485,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5543,7 +5543,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6072,7 +6072,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7006,7 +7006,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
