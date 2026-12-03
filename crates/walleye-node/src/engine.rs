@@ -517,7 +517,25 @@ impl Stream {
     /// writer on every append, and an open is not free. Whoever wants one
     /// writer rather than a rota gets it by routing, not by a process
     /// refusing to open: see `Engine::owner`.
-    async fn discard_fenced_writer(&self, reason: walleye_lance::FenceReason) -> bool {
+    ///
+    /// `epoch` is the writer the caller saw fenced, when it knows. A slot
+    /// that already holds a different writer was reopened by someone else
+    /// meanwhile, and is left alone: discarding it would fence the fresh
+    /// writer in turn, and with appends in flight on both, the stream would
+    /// do nothing but reopen.
+    async fn discard_fenced_writer(
+        &self,
+        reason: walleye_lance::FenceReason,
+        epoch: Option<u64>,
+    ) -> bool {
+        {
+            let slot = self.table.read().await;
+            if let (Some(seen), Some(current)) = (epoch, slot.as_ref())
+                && current.writer_epoch() != seen
+            {
+                return true;
+            }
+        }
         if reason == walleye_lance::FenceReason::PeerClaimedEpoch {
             // A claim taken away inside MIN_HOLD is a peer racing us rather
             // than a handover: it did not last long enough to replay the log
@@ -531,11 +549,19 @@ impl Stream {
                 _ => self.contention.store(0, Ordering::Release),
             }
         }
-        *self.claimed_at.lock().await = None;
-        let taken = self.table.write().await.take();
+        let taken = {
+            let mut slot = self.table.write().await;
+            if let (Some(seen), Some(current)) = (epoch, slot.as_ref())
+                && current.writer_epoch() != seen
+            {
+                return true;
+            }
+            slot.take()
+        };
         let Some(table) = taken else {
             return false;
         };
+        *self.claimed_at.lock().await = None;
         // A fenced writer cannot flush; never let closing it hold a request.
         let closing = tokio::time::timeout(std::time::Duration::from_secs(10), table.close());
         if closing.await.is_err() {
@@ -781,7 +807,7 @@ impl SnapshotSource for Stream {
             match error.fence_reason() {
                 Some(reason)
                     if attempt + 1 < Engine::RECLAIM_ATTEMPTS
-                        && self.discard_fenced_writer(reason).await =>
+                        && self.discard_fenced_writer(reason, None).await =>
                 {
                     self.wait_before_reclaiming().await;
                     continue;
@@ -1807,7 +1833,7 @@ impl Engine {
             // checked after the rows are durable.
             Ok(epoch) => {
                 if !self.owners.confirm(&stream.definition.name, epoch) {
-                    close_writer(stream).await;
+                    close_writer_at(stream, epoch).await;
                     return Err(Box::new(StaleOwner(stream.definition.name.clone())));
                 }
                 Ok(true)
@@ -1875,16 +1901,18 @@ impl Engine {
         // replaying the log. Each attempt waits longer than the last, so a
         // caller sees a slower write rather than a refused one.
         for attempt in 0..Self::RECLAIM_ATTEMPTS {
+            let mut fenced_epoch = None;
             let outcome = async {
                 let table = stream.shared().await?;
                 let epoch = table.writer_epoch();
+                fenced_epoch = Some(epoch);
                 table.append(batches.clone()).await?;
                 // Acknowledge only as the owner, at the epoch this writer
                 // holds, checked after the rows are durable rather than only
                 // before they were sent.
                 if !self.owners.confirm(&stream.definition.name, epoch) {
                     drop(table);
-                    close_writer(stream).await;
+                    close_writer_at(stream, epoch).await;
                     return Err(Box::new(StaleOwner(stream.definition.name.clone())) as Error);
                 }
                 Ok::<(), Error>(())
@@ -1912,7 +1940,7 @@ impl Engine {
                     owner: None,
                 }));
             }
-            if !stream.discard_fenced_writer(reason).await {
+            if !stream.discard_fenced_writer(reason, fenced_epoch).await {
                 return Err(error);
             }
             stream.wait_before_reclaiming().await;
@@ -2568,6 +2596,32 @@ impl Drop for Engine {
         }
     }
 }
+/// Close the table's writer if it is still the one at `epoch`. An append
+/// that finds its epoch stale must not close a writer opened since: with
+/// appends in flight on the old writer, each would close the new one and the
+/// stream would reopen forever.
+async fn close_writer_at(stream: &Stream, epoch: u64) {
+    let taken = {
+        let mut slot = stream.table.write().await;
+        if slot
+            .as_ref()
+            .is_none_or(|table| table.writer_epoch() != epoch)
+        {
+            return;
+        }
+        slot.take()
+    };
+    if let Some(table) = taken {
+        let closing = tokio::time::timeout(std::time::Duration::from_secs(10), table.close());
+        if closing.await.is_err() {
+            eprintln!(
+                "walleye.storage writer_close stream={} outcome=timeout",
+                stream.definition.name
+            );
+        }
+    }
+    *stream.lease.lock().await = None;
+}
 /// Close a table's writer without flushing it, and return its memory.
 async fn close_writer(stream: &Stream) {
     let taken = stream.table.write().await.take();
@@ -2826,6 +2880,39 @@ mod tests {
     /// records the default and is stored with it. Both answer SQL across the
     /// memtable and a flushed generation, which fails outright when the
     /// declared schema and the stored one disagree.
+    #[tokio::test]
+    async fn a_stale_append_closes_only_the_writer_it_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), None, "cache").await;
+        e.define(definition("t")).await.unwrap();
+        e.ingest("t", vec![json!({"id":1,"value":1})])
+            .await
+            .unwrap();
+        let stream = e.stream("t").await.unwrap();
+        let epoch = stream.table.read().await.as_ref().unwrap().writer_epoch();
+
+        // An append from an older writer finishing late leaves the current one.
+        close_writer_at(&stream, epoch - 1).await;
+        assert!(stream.table.read().await.is_some(), "newer writer kept");
+        assert!(
+            stream
+                .discard_fenced_writer(
+                    walleye_lance::FenceReason::PeerClaimedEpoch,
+                    Some(epoch - 1)
+                )
+                .await,
+            "a fence seen on an older writer retries with the current one"
+        );
+        assert!(stream.table.read().await.is_some(), "newer writer kept");
+
+        // The writer it did use is closed.
+        close_writer_at(&stream, epoch).await;
+        assert!(stream.table.read().await.is_none());
+        e.ingest("t", vec![json!({"id":2,"value":2})])
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn compression_is_fixed_by_the_definition_a_table_was_created_with() {
         let dir = tempfile::tempdir().unwrap();
