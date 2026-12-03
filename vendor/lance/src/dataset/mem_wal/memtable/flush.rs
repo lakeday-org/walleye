@@ -234,6 +234,10 @@ pub struct OrphanSweep {
     pub bytes: u64,
 }
 
+/// Generations a merge opens at once while it plans: each open is a few
+/// object-store round trips, and a tier can name hundreds of generations.
+const GENERATION_OPENS_IN_FLIGHT: usize = 16;
+
 pub struct MemTableFlusher {
     object_store: Arc<ObjectStore>,
     base_path: Path,
@@ -1431,13 +1435,7 @@ impl MemTableFlusher {
                 .collect();
         }
         let generation = merged.last().map(|s| s.generation).unwrap_or(0);
-        let input_rows: u64 = {
-            let mut total = 0;
-            for s in &merged {
-                total += self.generation_rows(s).await?;
-            }
-            total
-        };
+        let input_rows: u64 = self.generations_rows(&merged).await?.iter().sum();
 
         // Newest-per-key rows across the merged generations only.
         let snapshot = merged.iter().fold(
@@ -1722,26 +1720,43 @@ impl MemTableFlusher {
     /// Whether any of `sstables` holds a delete marker.
     async fn holds_tombstones(&self, sstables: &[SsTable]) -> Result<bool> {
         use crate::dataset::mem_wal::TOMBSTONE;
-        for sstable in sstables {
-            let uri = format!(
-                "{}/_mem_wal/{}/{}",
-                self.base_uri.trim_end_matches('/'),
-                self.shard_id,
-                sstable.path
-            );
-            let dataset = self.open_generation(&uri).await?;
-            if dataset.schema().field(TOMBSTONE).is_none() {
-                continue;
-            }
-            if dataset
-                .count_rows(Some(format!("{TOMBSTONE} = true")))
-                .await?
-                > 0
-            {
+        use futures::{StreamExt, TryStreamExt};
+        let mut held = futures::stream::iter(sstables.to_vec())
+            .map(|sstable: SsTable| async move {
+                let uri = format!(
+                    "{}/_mem_wal/{}/{}",
+                    self.base_uri.trim_end_matches('/'),
+                    self.shard_id,
+                    sstable.path
+                );
+                let dataset = self.open_generation(&uri).await?;
+                if dataset.schema().field(TOMBSTONE).is_none() {
+                    return Ok(false);
+                }
+                Ok::<bool, Error>(
+                    dataset
+                        .count_rows(Some(format!("{TOMBSTONE} = true")))
+                        .await?
+                        > 0,
+                )
+            })
+            .buffer_unordered(GENERATION_OPENS_IN_FLIGHT);
+        while let Some(holds) = held.try_next().await? {
+            if holds {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Row counts of `sstables`, in order, opening several at once.
+    async fn generations_rows(&self, sstables: &[SsTable]) -> Result<Vec<u64>> {
+        use futures::{StreamExt, TryStreamExt};
+        futures::stream::iter(sstables.to_vec())
+            .map(|sstable: SsTable| async move { self.generation_rows(&sstable).await })
+            .buffered(GENERATION_OPENS_IN_FLIGHT)
+            .try_collect()
+            .await
     }
 
     /// The generations one compaction should merge, oldest first, or `None`
@@ -1763,10 +1778,7 @@ impl MemTableFlusher {
     /// exceeding [`MAX_COMPACTION_ROWS`] is finished and is never merged
     /// again; reads fan out over those, a few per billion rows.
     async fn select_tier(&self, all: &[SsTable], fanout: usize) -> Result<Option<Vec<SsTable>>> {
-        let mut rows = Vec::with_capacity(all.len());
-        for sstable in all {
-            rows.push(self.generation_rows(sstable).await?);
-        }
+        let rows = self.generations_rows(all).await?;
         let fanout_f = (fanout.max(2)) as f64;
         let tier = |r: u64| -> u32 { ((r.max(1) as f64).ln() / fanout_f.ln()).floor() as u32 };
         let finished = |r: u64| r.saturating_mul(fanout as u64) > MAX_COMPACTION_ROWS;
@@ -1811,7 +1823,7 @@ impl MemTableFlusher {
     }
 
     pub(crate) async fn delete_generations(&self, sstables: &[SsTable]) -> Result<()> {
-        use futures::TryStreamExt;
+        use futures::{StreamExt, TryStreamExt};
         for sstable in sstables {
             let prefix =
                 crate::dataset::mem_wal::util::shard_base_path(&self.base_path, &self.shard_id)
@@ -1823,10 +1835,18 @@ impl MemTableFlusher {
                 .try_collect()
                 .await
                 .map_err(|e| Error::io(format!("list {prefix}: {e}")))?;
-            for object in objects {
-                match self.object_store.inner.delete(&object.location).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                    Err(e) => warn!("could not delete {}: {e}", object.location),
+            let paths = objects
+                .into_iter()
+                .map(|o| Ok(o.location))
+                .collect::<Vec<_>>();
+            let mut deleted = self
+                .object_store
+                .inner
+                .delete_stream(futures::stream::iter(paths).boxed());
+            while let Some(result) = deleted.next().await {
+                match result {
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(e) => warn!("could not delete in {prefix}: {e}"),
                 }
             }
         }
