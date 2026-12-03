@@ -922,6 +922,15 @@ impl MemTableFlusher {
         gen_path: &Path,
         mem_indexes: Option<&super::super::index::IndexStore>,
     ) -> Result<()> {
+        let Some(registry) = mem_indexes else {
+            return Ok(());
+        };
+        self.write_pk_index(gen_path, registry.pk_training_batches(8192)?)
+            .await
+    }
+
+    /// Write a generation's primary-key B-tree from sorted training batches.
+    async fn write_pk_index(&self, gen_path: &Path, batches: Vec<RecordBatch>) -> Result<()> {
         use datafusion::physical_plan::SendableRecordBatchStream;
         use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
         use lance_index::scalar::btree::train_btree_index;
@@ -929,10 +938,6 @@ impl MemTableFlusher {
 
         use crate::dataset::mem_wal::util::pk_index_path;
 
-        let Some(registry) = mem_indexes else {
-            return Ok(());
-        };
-        let batches = registry.pk_training_batches(8192)?;
         if batches.is_empty() {
             return Ok(());
         }
@@ -1604,7 +1609,7 @@ impl MemTableFlusher {
         // The stream, and with it the last sender, is gone once the write
         // returns, so the key thread has seen every row.
         let Keys {
-            registry,
+            mut registry,
             bloom,
             rows,
         } = keys
@@ -1649,7 +1654,16 @@ impl MemTableFlusher {
 
             stage("indexes");
             if has_pk {
-                self.create_pk_index(&gen_path, Some(&registry)).await?;
+                // Exporting a merge's keys is seconds of CPU; on an async
+                // worker it would hold the runtime that serves the node.
+                let (batches, kept) = tokio::task::spawn_blocking(move || {
+                    let batches = registry.pk_training_batches(8192);
+                    (batches, registry)
+                })
+                .await
+                .map_err(|e| Error::io(format!("compaction key export: {e}")))?;
+                registry = kept;
+                self.write_pk_index(&gen_path, batches?).await?;
                 stage("pk_index");
                 self.write_generation_blooms(&gen_path, Some(&bloom), &bloom)
                     .await?;
