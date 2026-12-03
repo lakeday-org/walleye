@@ -42,6 +42,10 @@ pub struct FlatIndex {
     all_addrs_map: RowAddrTreeMap,
     null_addrs_map: RowAddrTreeMap,
     df_schema: DFSchema,
+    /// Row positions in ascending value order, built on the first membership
+    /// probe. The page is kept in row-id order, so without it every probe
+    /// would have to compare against every value in the page.
+    by_value: std::sync::OnceLock<arrow_array::UInt32Array>,
 }
 
 impl DeepSizeOf for FlatIndex {
@@ -78,6 +82,7 @@ impl FlatIndex {
             all_addrs_map,
             null_addrs_map,
             df_schema,
+            by_value: std::sync::OnceLock::new(),
         })
     }
 
@@ -106,6 +111,15 @@ impl FlatIndex {
         if needles.is_empty() {
             return Ok(BTreeSet::new());
         }
+        // A few needles against a page of thousands: binary-search a sorted
+        // view instead of evaluating an IN-list over every value. Many
+        // needles, or a type the comparator cannot handle, take the
+        // vectorized scan below.
+        if needles.len() * 16 < self.data.num_rows()
+            && let Some(found) = self.search_sorted(needles)
+        {
+            return Ok(found);
+        }
         let query = SargableQuery::IsIn(needles.iter().map(|v| v.0.clone()).collect());
         let expr = query.to_expr(BTREE_VALUES_COLUMN.to_string());
         let expr = create_physical_expr(&expr, &self.df_schema, &ExecutionProps::default())?;
@@ -123,6 +137,61 @@ impl FlatIndex {
                 )?))
             })
             .collect()
+    }
+
+    /// [`Self::contains_values`] by binary search over the page's values in
+    /// sorted order. `None` when the values cannot be sorted or compared with
+    /// the needles, so the caller falls back to the scan.
+    fn search_sorted(
+        &self,
+        needles: &[OrderableScalarValue],
+    ) -> Option<BTreeSet<OrderableScalarValue>> {
+        use arrow_schema::SortOptions;
+        let values = self.values();
+        let by_value = match self.by_value.get() {
+            Some(sorted) => sorted,
+            None => {
+                let sorted = arrow_ord::sort::sort_to_indices(
+                    values.as_ref(),
+                    Some(SortOptions {
+                        descending: false,
+                        nulls_first: true,
+                    }),
+                    None,
+                )
+                .ok()?;
+                self.by_value.get_or_init(|| sorted)
+            }
+        };
+        let probes = ScalarValue::iter_to_array(needles.iter().map(|n| n.0.clone())).ok()?;
+        if probes.data_type() != values.data_type() {
+            return None;
+        }
+        let compare = arrow_ord::ord::make_comparator(
+            values.as_ref(),
+            probes.as_ref(),
+            SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+        )
+        .ok()?;
+        let order = by_value.values();
+        let mut found = BTreeSet::new();
+        for (probe, needle) in needles.iter().enumerate() {
+            if probes.is_null(probe) {
+                continue;
+            }
+            let at = order
+                .partition_point(|&row| compare(row as usize, probe) == std::cmp::Ordering::Less);
+            if at < order.len()
+                && !values.is_null(order[at] as usize)
+                && compare(order[at] as usize, probe) == std::cmp::Ordering::Equal
+            {
+                found.insert(needle.clone());
+            }
+        }
+        Some(found)
     }
 
     pub fn all(&self) -> NullableRowAddrSet {
@@ -350,6 +419,7 @@ impl CacheCodecImpl for FlatIndex {
             all_addrs_map,
             null_addrs_map,
             df_schema,
+            by_value: std::sync::OnceLock::new(),
         })
     }
 }
@@ -369,6 +439,57 @@ mod tests {
     use roaring::RoaringTreemap;
     use rstest::rstest;
     use std::collections::HashMap;
+
+    /// The sorted search and the IN-list scan agree, for keys present and
+    /// absent, on a page kept in row-id order rather than value order.
+    #[test]
+    fn sorted_search_matches_the_scan() {
+        use arrow_array::{Int64Array, StringArray};
+        let rows = 4096u64;
+        // Values shuffled against row ids, with a gap so absent keys exist.
+        let value = |row: u64| ((row * 7919) % rows) as i64 * 2;
+        for values in [
+            Arc::new(Int64Array::from_iter_values((0..rows).map(value))) as ArrayRef,
+            Arc::new(StringArray::from_iter_values(
+                (0..rows).map(|r| format!("k{}", value(r))),
+            )) as ArrayRef,
+        ] {
+            let batch = RecordBatch::try_from_iter([
+                (BTREE_VALUES_COLUMN, values.clone()),
+                (
+                    BTREE_IDS_COLUMN,
+                    Arc::new(UInt64Array::from_iter_values(0..rows)) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+            let index = FlatIndex::try_new(batch).unwrap();
+            let needle = |v: i64| {
+                OrderableScalarValue(match values.data_type() {
+                    arrow_schema::DataType::Int64 => ScalarValue::Int64(Some(v)),
+                    _ => ScalarValue::Utf8(Some(format!("k{v}"))),
+                })
+            };
+            for probe in [
+                vec![0, 1, 2],
+                vec![8190, 8191, 8192, -2],
+                vec![4095, 4096, 4097],
+            ] {
+                let needles: Vec<_> = probe.iter().map(|&v| needle(v)).collect();
+                let sorted = index.search_sorted(&needles).expect("sortable");
+                let expected: BTreeSet<_> = probe
+                    .iter()
+                    .filter(|&&v| (0..2 * rows as i64).contains(&v) && v % 2 == 0)
+                    .map(|&v| needle(v))
+                    .collect();
+                assert_eq!(sorted, expected, "{probe:?}");
+                // Enough needles to take the scan path give the same answer.
+                let many: Vec<_> = (0..300).map(needle).chain(needles.clone()).collect();
+                let scanned = index.contains_values(&many).unwrap();
+                let searched = index.search_sorted(&many).unwrap();
+                assert_eq!(scanned, searched);
+            }
+        }
+    }
 
     fn example_index() -> FlatIndex {
         let batch = gen_batch()
