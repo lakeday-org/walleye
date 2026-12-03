@@ -924,13 +924,23 @@ impl Engine {
         } else {
             None
         };
-        let owners = Arc::new(Ownership::new(
-            catalog.inner.clone(),
-            prefix.clone(),
-            &cluster.node_id,
-            cluster.endpoint.clone(),
-            lease,
-        ));
+        // A client of the lease's own: see `Ownership::with_lease_store`.
+        let (lease_store, _) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            &config.root_uri,
+            &params,
+        )
+        .await?;
+        let owners = Arc::new(
+            Ownership::new(
+                catalog.inner.clone(),
+                prefix.clone(),
+                &cluster.node_id,
+                cluster.endpoint.clone(),
+                lease,
+            )
+            .with_lease_store(lease_store.inner.clone()),
+        );
         let log = Arc::new(LogName::new(config.bitr_url.clone()));
         let engine = Self {
             config,
@@ -975,30 +985,79 @@ impl Engine {
     /// to forward to that address, and a peer that finds nobody there answers
     /// its caller that the owner is unreachable.
     pub async fn start(&self) -> Result<(), Error> {
-        let mut published = false;
-        for _ in 0..5 {
-            if self.owners.renew().await {
-                published = true;
-                break;
-            }
-        }
+        // The lease runs on a thread and runtime of its own. On the shared
+        // runtime, work that holds a worker without yielding (a merge probing
+        // keys, a scan decoding pages) delayed the renewer past the lease's
+        // lifetime, and the process stood itself down and lost every table
+        // it owned while perfectly healthy.
+        self.owners.beat();
+        let (published, renew) = {
+            let owners = self.owners.clone();
+            let (published_tx, published_rx) = tokio::sync::oneshot::channel();
+            let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("walleye-lease".into())
+                .spawn(move || {
+                    let runtime = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => runtime,
+                        Err(error) => {
+                            eprintln!(
+                                "walleye.ownership lease_runtime outcome=error error={error}"
+                            );
+                            return;
+                        }
+                    };
+                    let task = runtime.spawn(async move {
+                        let mut published = false;
+                        for _ in 0..5 {
+                            if owners.renew().await {
+                                published = true;
+                                break;
+                            }
+                        }
+                        let _ = published_tx.send(published);
+                        if published {
+                            owners.renew_forever().await;
+                        }
+                    });
+                    let _ = handle_tx.send(task.abort_handle());
+                    // Ends when the engine aborts the task at shutdown.
+                    let _ = runtime.block_on(task);
+                })?;
+            let handle = handle_rx
+                .await
+                .map_err(|_| "the lease thread could not start a runtime")?;
+            let published = published_rx.await.unwrap_or(false);
+            (published, handle)
+        };
         if !published {
             return Err("could not publish this process's lease in the bucket".into());
         }
-        let renew = tokio::spawn({
-            let owners = self.owners.clone();
-            async move { owners.renew_forever().await }
-        })
-        .abort_handle();
         let sample = tokio::spawn({
             let owners = self.owners.clone();
             async move { owners.sample_forever().await }
         })
         .abort_handle();
+        // The serving runtime's heartbeat, which the lease thread requires
+        // before it renews.
+        let beat = tokio::spawn({
+            let owners = self.owners.clone();
+            let every = self.owners.config().sample();
+            async move {
+                loop {
+                    owners.beat();
+                    tokio::time::sleep(every).await;
+                }
+            }
+        })
+        .abort_handle();
         self.background
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend([renew, sample]);
+            .extend([renew, sample, beat]);
         eprintln!(
             "walleye.ownership start node={} addr={}",
             self.owners.node(),
