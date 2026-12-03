@@ -965,6 +965,9 @@ struct ReplayResult {
 /// memtable. Rotation happens at WAL-entry boundaries, never mid-entry, so each
 /// sealed memtable covers a clean range of complete entries and stamps the last
 /// one as its SSTable's `replay_after_wal_entry_position`.
+/// WAL entries replay fetches ahead of the one it is applying.
+const WAL_REPLAY_READ_AHEAD: usize = 8;
+
 #[allow(clippy::too_many_arguments)]
 async fn replay_memtable_from_wal(
     manifest_store: Arc<ShardManifestStore>,
@@ -980,6 +983,8 @@ async fn replay_memtable_from_wal(
     max_memtable_size: usize,
     max_memtable_rows: usize,
 ) -> Result<ReplayResult> {
+    use futures::StreamExt;
+
     // WAL positions are 1-based (see `FIRST_WAL_ENTRY_POSITION`), so a
     // cursor of 0 means "no flush has ever stamped this shard" and replay
     // starts at position 1. After flushing position N the cursor holds N
@@ -998,12 +1003,23 @@ async fn replay_memtable_from_wal(
 
     let mut active = make_memtable(base_generation, 0)?;
 
+    // Read without the per-entry cursor hint: an unflushed history of N
+    // entries would otherwise spawn N detached manifest read+write pairs
+    // (measured at ~10 object-store requests per entry) that outlive the
+    // open. The tip is recorded once after the loop.
+    //
+    // Entries are fetched ahead of the one being applied, so a long history
+    // costs object-store bandwidth rather than one round trip per entry.
+    // Reads past the tip only find NotFound; nothing else writes this shard
+    // while we hold its epoch.
+    let mut entries = futures::stream::iter(start_position..)
+        .map(|position| tailer.read_entry_without_cursor(position))
+        .buffered(WAL_REPLAY_READ_AHEAD);
     loop {
-        // Read without the per-entry cursor hint: an unflushed history of N
-        // entries would otherwise spawn N detached manifest read+write pairs
-        // (measured at ~10 object-store requests per entry) that outlive the
-        // open. The tip is recorded once after the loop.
-        match tailer.read_entry_without_cursor(position).await? {
+        let Some(read) = entries.next().await else {
+            break;
+        };
+        match read? {
             // The first NotFound proves the WAL tip is at `position`, which
             // is the next write position to hand back.
             None => break,
@@ -1084,6 +1100,8 @@ async fn replay_memtable_from_wal(
             }
         }
     }
+
+    drop(entries);
 
     // One cursor hint for the whole replay: the last entry actually read.
     if position > start_position {

@@ -407,3 +407,92 @@ async fn production_lance_data_path_is_immutable_across_cache_restart() {
         backend.close().await.expect("close");
     }
 }
+
+#[tokio::test]
+async fn a_cold_scan_fills_its_missing_blocks_with_one_request_per_span() {
+    let directory = tempdir().expect("directory");
+    let origin = Arc::new(Origin::default());
+    let path = Path::from("data/file.lance");
+    let expected = Bytes::from((0..64 * 4096).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    origin
+        .put(&path, expected.clone().into())
+        .await
+        .expect("put");
+    let backend = Arc::new(
+        LanceFoyerCacheBackend::new(&directory, 4 * 1024 * 1024, 16 * 1024 * 1024, "cache")
+            .await
+            .expect("backend"),
+    );
+    let store = LanceCachedObjectStore::new(origin.clone(), backend.clone(), "binding-a", 4096)
+        .expect("store");
+    // Warm two scattered blocks; the scan below must reuse them, not refetch.
+    store.get_range(&path, 8192..8200).await.expect("warm");
+    store.get_range(&path, 40000..40010).await.expect("warm");
+    let warm = origin.gets.load(Ordering::SeqCst);
+    assert_eq!(warm, 2, "a lone miss is one block request");
+    assert_eq!(
+        store
+            .get(&path)
+            .await
+            .expect("scan")
+            .bytes()
+            .await
+            .expect("body"),
+        expected
+    );
+    assert_eq!(
+        origin.gets.load(Ordering::SeqCst) - warm,
+        1,
+        "64 blocks of 4 KiB fit one 8 MiB span, so the misses share one GET"
+    );
+    let filled = origin.gets.load(Ordering::SeqCst);
+    assert_eq!(
+        store.get_range(&path, 100..200_000).await.expect("hot"),
+        expected.slice(100..200_000)
+    );
+    assert_eq!(
+        origin.gets.load(Ordering::SeqCst),
+        filled,
+        "every block of the span was cached"
+    );
+    backend.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn wal_entries_bypass_the_cache_with_one_plain_read() {
+    let directory = tempdir().expect("directory");
+    let origin = Arc::new(Origin::default());
+    let path = Path::from("t/_mem_wal/0b6c3f6e-1111-2222-3333-444455556666/wal/0101.arrow");
+    let expected = Bytes::from(vec![7u8; 3 * 4096 + 5]);
+    origin
+        .put(&path, expected.clone().into())
+        .await
+        .expect("put");
+    let backend = Arc::new(
+        LanceFoyerCacheBackend::new(&directory, 64 * 1024, 8 * 1024 * 1024, "cache")
+            .await
+            .expect("backend"),
+    );
+    let store = LanceCachedObjectStore::new(origin.clone(), backend.clone(), "binding-a", 4096)
+        .expect("store")
+        .with_immutable_lance_files();
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .get(&path)
+                .await
+                .expect("read")
+                .bytes()
+                .await
+                .expect("body"),
+            expected
+        );
+    }
+    assert_eq!(origin.heads.load(Ordering::SeqCst), 0, "no validation HEAD");
+    assert_eq!(
+        origin.gets.load(Ordering::SeqCst),
+        2,
+        "one GET per read, never cached"
+    );
+    backend.close().await.expect("close");
+}

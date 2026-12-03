@@ -22,6 +22,12 @@ use tokio::sync::OnceCell;
 
 use crate::LanceCacheError;
 
+/// Largest origin GET one cache fill issues. Misses inside one span share it,
+/// so a cold scan pays one round trip per span rather than per block.
+const FILL_SPAN_BYTES: u64 = 8 * 1024 * 1024;
+/// Spans one read fills at once, ahead of the consumer.
+const FILL_SPANS_IN_FLIGHT: usize = 4;
+
 #[derive(Clone, Debug)]
 struct Version {
     meta: ObjectMeta,
@@ -267,6 +273,86 @@ impl LanceCachedObjectStore {
             })?;
         Ok(value.0.clone())
     }
+
+    /// Read a run of consecutive blocks, filling every miss in it with one
+    /// ranged GET instead of one round trip per block. A lone miss keeps the
+    /// single-flight fill, so concurrent point reads still share one request.
+    async fn span(
+        cache: LanceCache,
+        origin: Arc<dyn ObjectStore>,
+        template: BlockKey,
+        blocks: std::ops::Range<u64>,
+    ) -> Result<Vec<(u64, Bytes)>> {
+        let geometry = template.geometry;
+        let key = |number: u64| {
+            let mut key = template.clone();
+            key.start = number * geometry;
+            key
+        };
+        let mut parts: Vec<Option<Bytes>> =
+            futures::future::join_all(blocks.clone().map(|number| {
+                let key = key(number);
+                let cache = cache.clone();
+                async move { cache.get_with_key(&key).await.map(|block| block.0.clone()) }
+            }))
+            .await;
+        let missing: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].is_none()).collect();
+        match missing.as_slice() {
+            [] => {}
+            [only] => {
+                let number = blocks.start + *only as u64;
+                parts[*only] = Some(Self::block(cache, origin, key(number)).await?);
+            }
+            [head, .., tail] => {
+                let from = (blocks.start + *head as u64) * geometry;
+                let to = template
+                    .size
+                    .min((blocks.start + *tail as u64 + 1) * geometry);
+                let fail = |message: &'static str| object_store::Error::Generic {
+                    store: "LanceCachedObjectStore",
+                    source: message.into(),
+                };
+                let response = origin
+                    .get_opts(
+                        &template.path,
+                        GetOptions {
+                            range: Some((from..to).into()),
+                            if_match: template.e_tag.clone(),
+                            version: template.version.clone(),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                if response.meta.size != template.size
+                    || response.meta.e_tag != template.e_tag
+                    || response.range != (from..to)
+                {
+                    return Err(fail("origin changed while filling Lance cache blocks"));
+                }
+                let bytes = response.bytes().await?;
+                if bytes.len() as u64 != to - from {
+                    return Err(fail("origin returned incomplete Lance cache blocks"));
+                }
+                for (index, part) in parts.iter_mut().enumerate().take(*tail + 1).skip(*head) {
+                    if part.is_some() {
+                        continue;
+                    }
+                    let key = key(blocks.start + index as u64);
+                    let begin = (key.start - from) as usize;
+                    let end = bytes.len().min(begin + geometry as usize);
+                    let block = bytes.slice(begin..end);
+                    cache
+                        .insert_with_key(&key, Arc::new(Block(block.clone())))
+                        .await;
+                    *part = Some(block);
+                }
+            }
+        }
+        Ok(blocks
+            .zip(parts)
+            .map(|(number, part)| (number * geometry, part.expect("every block filled")))
+            .collect())
+    }
 }
 
 impl fmt::Display for LanceCachedObjectStore {
@@ -299,6 +385,11 @@ impl ObjectStore for LanceCachedObjectStore {
 
     /// Stream bounded cache blocks for the validated requested object version.
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
+        if wal_entry_path(path) {
+            // Replay reads each WAL entry once, whole: one plain GET beats a
+            // validated, block-split fill that would only evict hot data.
+            return self.origin.get_opts(path, options).await;
+        }
         let version = self.version(path, &options).await?;
         let pinned_version = options
             .version
@@ -337,22 +428,26 @@ impl ObjectStore for LanceCachedObjectStore {
             };
             let cache = self.cache.clone();
             let origin = Arc::clone(&self.origin);
-            stream::iter(first..last)
-                .map(move |number| {
-                    let mut key = template.clone();
-                    key.start = number * geometry;
-                    let start = key.start;
-                    let requested = requested.clone();
-                    let cache = cache.clone();
-                    let origin = Arc::clone(&origin);
-                    async move {
-                        let bytes = Self::block(cache, origin, key).await?;
-                        let begin = requested.start.saturating_sub(start) as usize;
-                        let end = bytes.len().min((requested.end - start) as usize);
-                        Ok(bytes.slice(begin..end))
-                    }
+            let span = (FILL_SPAN_BYTES / geometry).max(1);
+            stream::iter((first..last).step_by(span as usize))
+                .map(move |from| {
+                    let blocks = from..(from + span).min(last);
+                    Self::span(cache.clone(), Arc::clone(&origin), template.clone(), blocks)
                 })
-                .buffered(4)
+                .buffered(FILL_SPANS_IN_FLIGHT)
+                .map(move |filled| match filled {
+                    Ok(blocks) => {
+                        let requested = requested.clone();
+                        stream::iter(blocks.into_iter().map(move |(start, bytes)| {
+                            let begin = requested.start.saturating_sub(start) as usize;
+                            let end = bytes.len().min((requested.end - start) as usize);
+                            Ok(bytes.slice(begin..end))
+                        }))
+                        .left_stream()
+                    }
+                    Err(error) => stream::once(async move { Err(error) }).right_stream(),
+                })
+                .flatten()
                 .boxed()
         };
         Ok(GetResult {
@@ -385,6 +480,15 @@ impl ObjectStore for LanceCachedObjectStore {
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         self.origin.copy_opts(from, to, options).await
     }
+}
+
+/// A MemWAL entry: `.../_mem_wal/{shard}/wal/{position}.arrow`, written once.
+fn wal_entry_path(path: &Path) -> bool {
+    let parts: Vec<_> = path.as_ref().split('/').collect();
+    matches!(
+        parts.as_slice(),
+        [.., "_mem_wal", _, "wal", name] if name.ends_with(".arrow")
+    )
 }
 
 /// Only UUID-scoped index directories and Lance's UUID-derived data filenames are immutable.
