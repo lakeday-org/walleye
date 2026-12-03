@@ -2867,8 +2867,15 @@ async fn compact_stream(
     );
     let merged = result.merged.clone();
     let name = stream.definition.name.clone();
+    let held = stream.clone();
     tokio::spawn(async move {
         tokio::time::sleep(query_timeout * 2).await;
+        // An overlap verification reads every generation it started with,
+        // for as long as an hour on a large table, so the generations this
+        // merge replaced stay until it ends.
+        while held.verifying.load(Ordering::Acquire) {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
         if let Err(error) = compactor.delete_generations(&merged).await {
             eprintln!(
                 "walleye.storage compaction stream={} stage=delete outcome=error error={}",
