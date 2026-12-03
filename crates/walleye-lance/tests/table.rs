@@ -618,6 +618,17 @@ async fn reads_across_generations_keep_only_the_newest_row_per_key() {
         generations.len(),
         "every generation has an exact bloom"
     );
+    // Generations written before blooms, or in the old header-less format,
+    // must be rebuilt rather than trusted: an all-zero bitset would rule out
+    // every key and let the older copies through.
+    let bloom_paths: Vec<_> = walk(&d.path().join("newest"))
+        .into_iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == "pk_bloom.bin"))
+        .collect();
+    std::fs::remove_file(&bloom_paths[0]).unwrap();
+    for path in &bloom_paths[1..] {
+        std::fs::write(path, vec![0u8; 1024]).unwrap();
+    }
 
     let mut seen = std::collections::BTreeMap::new();
     for b in table.scan(None, 100_000).await.unwrap().iter() {
@@ -651,5 +662,9 @@ async fn reads_across_generations_keep_only_the_newest_row_per_key() {
             _ => "a",
         };
         assert_eq!(v, expected, "id {id}");
+    }
+    for path in &bloom_paths {
+        let len = std::fs::metadata(path).expect("bloom rewritten").len();
+        assert_eq!(len % 32, 8, "{} carries the hash canary", path.display());
     }
 }

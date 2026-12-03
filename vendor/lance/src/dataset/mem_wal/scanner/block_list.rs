@@ -35,11 +35,12 @@ use lance_index::scalar::{
 use uuid::Uuid;
 
 use super::data_source::{FreshTierWatermark, LsmDataSource, LsmGeneration};
-use super::exec::validate_pk_types;
+use super::exec::{compute_pk_hash, validate_pk_types};
 use super::sstable_cache::{DatasetCache, open_sstable};
 use crate::dataset::Dataset;
 use crate::dataset::mem_wal::PK_BLOOM_FILE;
 use crate::dataset::mem_wal::index::encode_pk_tuple;
+use crate::dataset::mem_wal::memtable::flush::{decode_pk_bloom, empty_pk_bloom, encode_pk_bloom};
 use crate::dataset::mem_wal::util::PK_INDEX_DIR;
 use crate::dataset::mem_wal::write::{BatchStore, IndexStore};
 use crate::session::Session;
@@ -556,7 +557,7 @@ async fn open_pk_index(
         Arc::new(index_cache.clone()),
     ));
 
-    let bloom = load_pk_bloom(&dataset).await?;
+    let bloom = load_pk_bloom(&dataset, pk_columns).await?;
     let plugin = PK_BTREE_REGISTRY.get_plugin_by_name("BTree")?;
     // Cache the opened index in the session cache (mirrors `open_scalar_index`).
     if let Some(index) = plugin
@@ -599,23 +600,118 @@ async fn sidecar_has_files(
     }
 }
 
-/// The generation's exact key bloom, or `None` for a generation written
-/// before it had one.
-async fn load_pk_bloom(dataset: &Dataset) -> Result<Option<Arc<Sbbf>>> {
-    let path = dataset.base.clone().join(PK_BLOOM_FILE);
+/// Exact key blooms held in memory, so a query plans its block lists without
+/// rereading them. Generations are immutable, so a bloom never goes stale;
+/// the oldest are dropped once the total passes [`PK_BLOOM_CACHE_BYTES`].
+const PK_BLOOM_CACHE_BYTES: usize = 8 << 30;
+
+type BloomCell = Arc<tokio::sync::OnceCell<Option<Arc<Sbbf>>>>;
+
+#[derive(Default)]
+struct BloomCache {
+    cells: HashMap<String, BloomCell>,
+    order: std::collections::VecDeque<(String, usize)>,
+    bytes: usize,
+}
+
+static PK_BLOOMS: LazyLock<std::sync::Mutex<BloomCache>> = LazyLock::new(Default::default);
+
+/// The generation's exact key bloom. One that is missing, predates the
+/// canary header, or was hashed differently is rebuilt from the
+/// generation's key columns and written back, so every generation ends up
+/// answering from a bloom. `None` only when the table has no primary key or
+/// the rebuild fails, in which case every key is probed.
+async fn load_pk_bloom(dataset: &Dataset, pk_columns: &[String]) -> Result<Option<Arc<Sbbf>>> {
+    let key = dataset.uri().to_string();
+    let cell = {
+        let mut cache = PK_BLOOMS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.cells.entry(key.clone()).or_default().clone()
+    };
+    let mut loaded = false;
+    let bloom = cell
+        .get_or_try_init(|| async {
+            loaded = true;
+            read_or_rebuild_pk_bloom(dataset, pk_columns).await
+        })
+        .await?
+        .clone();
+    if loaded {
+        let size = bloom.as_ref().map_or(0, |b| b.size_bytes());
+        let mut cache = PK_BLOOMS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.order.push_back((key, size));
+        cache.bytes += size;
+        while cache.bytes > PK_BLOOM_CACHE_BYTES {
+            let Some((old, size)) = cache.order.pop_front() else {
+                break;
+            };
+            cache.cells.remove(&old);
+            cache.bytes -= size;
+        }
+    }
+    Ok(bloom)
+}
+
+async fn read_or_rebuild_pk_bloom(
+    dataset: &Dataset,
+    pk_columns: &[String],
+) -> Result<Option<Arc<Sbbf>>> {
     use object_store::ObjectStoreExt;
+    let path = dataset.base.clone().join(PK_BLOOM_FILE);
     match dataset.object_store.inner.get(&path).await {
         Ok(result) => {
             let bytes = result
                 .bytes()
                 .await
                 .map_err(|e| Error::io(format!("read {path}: {e}")))?;
-            let bloom = Sbbf::new(&bytes).map_err(|e| Error::io(format!("read {path}: {e:?}")))?;
-            Ok(Some(Arc::new(bloom)))
+            if let Some(bloom) = decode_pk_bloom(&bytes) {
+                return Ok(Some(Arc::new(bloom)));
+            }
         }
-        Err(object_store::Error::NotFound { .. }) => Ok(None),
-        Err(e) => Err(Error::io(format!("read {path}: {e}"))),
+        Err(object_store::Error::NotFound { .. }) => {}
+        Err(e) => return Err(Error::io(format!("read {path}: {e}"))),
     }
+    if pk_columns.is_empty() {
+        return Ok(None);
+    }
+    let bloom = match rebuild_pk_bloom(dataset, pk_columns).await {
+        Ok(bloom) => bloom,
+        Err(error) => {
+            log::warn!("rebuilding {path}: {error}; probing every key instead");
+            return Ok(None);
+        }
+    };
+    // Best effort: another reader may write the same bytes, and a failed
+    // write only means the next process rebuilds it again.
+    if let Err(error) = dataset
+        .object_store
+        .inner
+        .put(&path, bytes::Bytes::from(encode_pk_bloom(&bloom)).into())
+        .await
+    {
+        log::warn!("writing rebuilt {path}: {error}");
+    }
+    Ok(Some(Arc::new(bloom)))
+}
+
+/// Hash every key the generation holds, deleted rows included: a bloom may
+/// admit keys that are absent, never rule out one that is present.
+async fn rebuild_pk_bloom(dataset: &Dataset, pk_columns: &[String]) -> Result<Sbbf> {
+    let rows = dataset.count_rows(None).await?;
+    let mut bloom = empty_pk_bloom(rows)?;
+    let mut scanner = dataset.scan();
+    scanner.project(pk_columns)?;
+    let pk_indices: Vec<usize> = (0..pk_columns.len()).collect();
+    let mut stream = scanner.try_into_stream().await?;
+    while let Some(batch) = stream.try_next().await? {
+        for row in 0..batch.num_rows() {
+            bloom.insert_hash(compute_pk_hash(&batch, &pk_indices, row));
+        }
+    }
+    Ok(bloom)
 }
 
 /// Reconstruct the PK membership needed by cross-generation deduplication for

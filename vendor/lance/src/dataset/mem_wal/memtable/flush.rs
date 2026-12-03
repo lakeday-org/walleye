@@ -88,15 +88,61 @@ pub const PK_BLOOM_FILE: &str = "pk_bloom.bin";
 /// False-positive rate of [`PK_BLOOM_FILE`]: about ten bits a key.
 const PK_BLOOM_FPP: f64 = 0.01;
 
+/// An empty exact bloom for `rows` keys.
+pub(crate) fn empty_pk_bloom(rows: usize) -> Result<Sbbf> {
+    Sbbf::with_ndv_fpp(rows.max(1024) as u64, PK_BLOOM_FPP)
+        .map_err(|e| Error::io(format!("bloom filter: {e:?}")))
+}
+
 fn pk_bloom(batches: &[RecordBatch], pk_indices: &[usize], rows: usize) -> Result<Sbbf> {
-    let mut bloom = Sbbf::with_ndv_fpp(rows.max(1024) as u64, PK_BLOOM_FPP)
-        .map_err(|e| Error::io(format!("bloom filter: {e:?}")))?;
+    let mut bloom = empty_pk_bloom(rows)?;
     for batch in batches {
         for row in 0..batch.num_rows() {
             bloom.insert_hash(compute_pk_hash(batch, pk_indices, row));
         }
     }
     Ok(bloom)
+}
+
+/// [`compute_pk_hash`] of a fixed key. It leads every [`PK_BLOOM_FILE`], so a
+/// reader whose hasher differs from the writer's (the standard library may
+/// change it between releases) treats the bloom as absent instead of
+/// trusting it to rule keys out.
+fn pk_hash_canary() -> u64 {
+    static CANARY: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow_array::Int64Array::from(vec![
+                    0x5741_4c4c_4559_0001_i64,
+                ])) as arrow_array::ArrayRef,
+            ),
+            (
+                "name",
+                Arc::new(arrow_array::StringArray::from(vec!["walleye"])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .expect("fixed canary batch");
+        compute_pk_hash(&batch, &[0, 1], 0)
+    });
+    *CANARY
+}
+
+/// Serialize an exact bloom as [`PK_BLOOM_FILE`]: the hash canary, then the bitset.
+pub(crate) fn encode_pk_bloom(bloom: &Sbbf) -> Vec<u8> {
+    let mut bytes = pk_hash_canary().to_le_bytes().to_vec();
+    bytes.extend_from_slice(&bloom.to_bytes());
+    bytes
+}
+
+/// Read a [`PK_BLOOM_FILE`]. `None` when it was written by an earlier format
+/// or another hasher, either of which could rule out a key that is present.
+pub(crate) fn decode_pk_bloom(bytes: &[u8]) -> Option<Sbbf> {
+    let (canary, bitset) = bytes.split_at_checked(8)?;
+    if u64::from_le_bytes(canary.try_into().ok()?) != pk_hash_canary() {
+        return None;
+    }
+    Sbbf::new(bitset).ok()
 }
 
 /// The most rows one compaction writes. A generation that would need a
@@ -590,8 +636,12 @@ impl MemTableFlusher {
         )
         .await?;
         if let Some(exact) = exact {
-            self.write_bloom_filter(&gen_path.clone().join(PK_BLOOM_FILE), exact)
-                .await?;
+            let path = gen_path.clone().join(PK_BLOOM_FILE);
+            self.object_store
+                .inner
+                .put(&path, Bytes::from(encode_pk_bloom(exact)).into())
+                .await
+                .map_err(|e| Error::io(format!("write {path}: {e}")))?;
         }
         Ok(())
     }
