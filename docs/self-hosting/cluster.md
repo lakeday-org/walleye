@@ -192,6 +192,15 @@ suffix, new on every start. Only that process writes its lease. It renews every
 third of `ttl_ms`, and a renewal counts only if it went out while the process
 was still an owner and landed within the skew allowance.
 
+Renewals run on a thread of their own with their own connection to the
+bucket, so a busy node — a large merge, a long flush — cannot delay one past
+its deadline. That thread must not keep a wedged process alive either, so each
+round it also queues a heartbeat on the serving runtime, and it renews only if
+a heartbeat ran within the last `ttl_ms`. A process whose serving runtime
+stalls stops renewing and lets its lease lapse, as if it were paused. A renewal
+that did not count is tried again after an eighth of the interval rather than a
+whole one.
+
 `_walleye/own/<table>/<seq>.json` is a table's ownership record, one object
 per version:
 

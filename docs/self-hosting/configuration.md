@@ -96,6 +96,11 @@ A dead node's tables move after about ttl plus skew plus one sample, 14
 seconds by default, plus the time to replay the log. A shorter ttl moves them
 sooner and renews more often.
 
+On a bucket across the internet, such as R2 or S3 reached from outside its
+region, a write takes long enough that the defaults leave little slack. A ttl
+of `30000` and a skew of `5000` keep a slow write from costing a node its
+tables, at the price of about 40 seconds before a dead node's tables move.
+
 ## Workers
 
 Only relevant if you write workers, which the

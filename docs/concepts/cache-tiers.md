@@ -25,6 +25,19 @@ more room.
 It is also disposable. Losing it costs time and never data, which is why a
 restart, a replacement or a resize is safe and merely cold.
 
+## How a cold read reaches the bucket
+
+The cache works in 64 KiB blocks. A read that misses several blocks in a row
+fetches them as one ranged request of up to 8 MiB rather than one request per
+block, keeps four such spans in flight, and stores every block it got. A node
+allows 128 reads of the bucket in flight at once. Object storage answers in
+tens to hundreds of milliseconds whatever the size, so the number of requests
+in flight decides a cold scan's speed far more than the bandwidth does.
+
+The write-ahead log is the exception. Its entries are read once, on replay,
+and go straight to the bucket without passing through the cache, so a replay
+does not evict what queries use.
+
 ## The real limit is how many tables stay open
 
 For most workloads the binding constraint is not how much data a tier holds. It
