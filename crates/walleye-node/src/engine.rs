@@ -993,6 +993,7 @@ impl Engine {
         self.owners.beat();
         let (published, renew) = {
             let owners = self.owners.clone();
+            let serving = tokio::runtime::Handle::current();
             let (published_tx, published_rx) = tokio::sync::oneshot::channel();
             let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
@@ -1020,7 +1021,7 @@ impl Engine {
                         }
                         let _ = published_tx.send(published);
                         if published {
-                            owners.renew_forever().await;
+                            owners.renew_forever(serving).await;
                         }
                     });
                     let _ = handle_tx.send(task.abort_handle());
@@ -1041,23 +1042,10 @@ impl Engine {
             async move { owners.sample_forever().await }
         })
         .abort_handle();
-        // The serving runtime's heartbeat, which the lease thread requires
-        // before it renews.
-        let beat = tokio::spawn({
-            let owners = self.owners.clone();
-            let every = self.owners.config().sample();
-            async move {
-                loop {
-                    owners.beat();
-                    tokio::time::sleep(every).await;
-                }
-            }
-        })
-        .abort_handle();
         self.background
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend([renew, sample, beat]);
+            .extend([renew, sample]);
         eprintln!(
             "walleye.ownership start node={} addr={}",
             self.owners.node(),

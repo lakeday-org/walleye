@@ -543,9 +543,17 @@ impl Ownership {
 
     /// Renew for as long as the process runs and its serving runtime keeps
     /// beating.
-    pub async fn renew_forever(&self) {
+    ///
+    /// Each round first hands `serving` a task that records a beat. It goes
+    /// on the runtime's shared queue, which any free worker takes, so the
+    /// beat stops only when no worker can run anything, not when one is
+    /// busy. (A timer-driven task on that runtime is woken onto one worker
+    /// that nothing can steal it from, which is why the renewer is not one.)
+    pub async fn renew_forever(self: Arc<Self>, serving: tokio::runtime::Handle) {
         let mut stalled = false;
         loop {
+            let beating = self.clone();
+            drop(serving.spawn(async move { beating.beat() }));
             let issued = Instant::now();
             let renewed = if self.serving() {
                 stalled = false;
