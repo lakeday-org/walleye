@@ -76,6 +76,8 @@ pub struct CompactionResult {
     pub merged: Vec<SsTable>,
     pub output: SsTable,
     pub rows: usize,
+    /// How long each stage of the merge took, in the order they ran.
+    pub stages: Vec<(&'static str, std::time::Duration)>,
 }
 
 /// A generation's exact key bloom: built from the rows it holds, sized to
@@ -1374,6 +1376,12 @@ impl MemTableFlusher {
         use lance_index::vector::{ivf::IvfBuildParams, sq::builder::SQBuildParams};
         use std::collections::HashSet;
 
+        let mut stages: Vec<(&'static str, std::time::Duration)> = Vec::new();
+        let mut stage_started = std::time::Instant::now();
+        let mut stage = |name: &'static str| {
+            stages.push((name, stage_started.elapsed()));
+            stage_started = std::time::Instant::now();
+        };
         self.manifest_store.check_fenced(epoch).await?;
         let Some(manifest) = self.manifest_store.read_latest().await? else {
             return Ok(None);
@@ -1562,6 +1570,7 @@ impl MemTableFlusher {
             input_rows
         );
         let uri = self.path_to_uri(&gen_path);
+        stage("plan");
         let write_params = WriteParams {
             max_rows_per_file: usize::MAX,
             data_storage_version: Some(self.base_storage_version().await?.to_selector()),
@@ -1573,6 +1582,7 @@ impl MemTableFlusher {
             .with_params(&write_params)
             .execute_stream(rows_stream)
             .await?;
+        stage("scan_and_write");
         let mut dataset = self.open_generation(&uri).await?;
         let (rows, registry, bloom) = {
             let mut keys = keys
@@ -1624,10 +1634,13 @@ impl MemTableFlusher {
                 }
             }
 
+            stage("indexes");
             if has_pk {
                 self.create_pk_index(&gen_path, Some(&registry)).await?;
+                stage("pk_index");
                 self.write_generation_blooms(&gen_path, Some(&bloom), &bloom)
                     .await?;
+                stage("blooms");
             }
         }
         // A merge's key index holds one allocation per row, up to
@@ -1637,6 +1650,7 @@ impl MemTableFlusher {
         drop(keys);
 
         self.warm_generation(&uri).await;
+        stage("warm");
 
         let merged_paths: HashSet<String> = merged.iter().map(|s| s.path.clone()).collect();
         let output = SsTable {
@@ -1662,6 +1676,7 @@ impl MemTableFlusher {
             })
             .await?;
         self.publish_manifest(&new_manifest).await;
+        stage("commit");
         info!(
             "Compacted shard {} into generation {} (manifest version {})",
             self.shard_id, generation, new_manifest.version
@@ -1670,6 +1685,7 @@ impl MemTableFlusher {
             merged,
             output,
             rows,
+            stages,
         }))
     }
 

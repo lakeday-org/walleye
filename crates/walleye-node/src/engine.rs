@@ -2764,8 +2764,14 @@ async fn compact_stream(
     let Some(result) = result else {
         return Ok(None);
     };
+    let stages = result
+        .stages
+        .iter()
+        .map(|(name, took)| format!("{name}_ms={}", took.as_millis()))
+        .collect::<Vec<_>>()
+        .join(" ");
     eprintln!(
-        "walleye.storage compaction stream={} merged={} rows={} elapsed_ms={}",
+        "walleye.storage compaction stream={} merged={} rows={} elapsed_ms={} {stages}",
         stream.definition.name,
         result.merged.len(),
         result.rows,
