@@ -67,7 +67,7 @@ impl CachedStorage {
         params.object_store_wrapper = Some(Arc::new(CacheWrapper {
             backend: cache.clone(),
             identity,
-            permits: Arc::new(tokio::sync::Semaphore::new(16)),
+            permits: Arc::new(tokio::sync::Semaphore::new(ORIGIN_READS)),
         }));
         let session = Arc::new(Session::with_cache_backends(
             CacheSpec::Backend(cache.clone()),
@@ -87,6 +87,13 @@ impl CachedStorage {
         })
     }
 }
+/// Origin reads in flight at once across the node. Lance reads a column page
+/// at a time, often tens of kilobytes, so each read is mostly the object
+/// store's latency: at 16, a merge or cold scan on R2 read about 10 MB/s.
+/// Enough reads in flight hide that latency; the bound is what keeps a burst
+/// from opening thousands of connections.
+const ORIGIN_READS: usize = 128;
+
 #[derive(Debug)]
 struct CacheWrapper {
     backend: Arc<dyn CacheBackend>,
