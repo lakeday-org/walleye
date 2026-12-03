@@ -3233,6 +3233,19 @@ mod tests {
             json!([{"before":2,"also_before":2}])
         );
         assert_eq!(captured.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A count reads only the keys, and a filter on a column it does not
+        // return still sees each key's newest row: id 0 moved from 2 to 3.
+        for (sql, n) in [
+            ("SELECT count(*) AS n FROM a WHERE value = 2", 0),
+            ("SELECT count(*) AS n FROM a WHERE value = 3", 1),
+            ("SELECT count(*) AS n FROM a", 1),
+        ] {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&e.query(sql).await.unwrap()).unwrap(),
+                json!([{ "n": n }]),
+                "{sql}"
+            );
+        }
 
         // Concurrent idempotent definitions must share the same writer. Multiple
         // requests per stream and across streams must preserve every unique row.

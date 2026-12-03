@@ -1080,8 +1080,21 @@ impl crate::sql::SnapshotPlanSource for CapturedSnapshot {
         &self,
         filters: &[Expr],
         limit: Option<usize>,
+        projection: Option<&[String]>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let mut scanner = self.scanner();
+        if let Some(columns) = projection {
+            // A plan with no columns, like a count's, still needs its rows,
+            // and the keys are what the scan reads to keep the newest of each.
+            let columns = if columns.is_empty() {
+                self.primary_keys.as_slice()
+            } else {
+                columns
+            };
+            scanner = scanner
+                .project(columns)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
         if let Some((first, rest)) = filters.split_first() {
             let filter = rest
                 .iter()

@@ -57,10 +57,13 @@ pub trait SnapshotSource: Send + Sync {
 #[async_trait::async_trait]
 pub(crate) trait SnapshotPlanSource: Send + Sync {
     fn schema(&self) -> SchemaRef;
+    /// `projection` names the columns the plan must produce; `None` is all
+    /// of them. Only those are read, so a count reads no more than the keys.
     async fn plan(
         &self,
         filters: &[Expr],
         limit: Option<usize>,
+        projection: Option<&[String]>,
     ) -> DfResult<Arc<dyn ExecutionPlan>>;
     /// Build a LanceDB-style search plan: optional SQL filter, projection,
     /// limit/offset, and optional nearest-neighbor query.
@@ -266,20 +269,26 @@ impl TableProvider for TableSnapshot {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let plan = self.0.plan(filters, limit).await?;
-        let plan = if let Some(indices) = projection {
-            let expressions: Vec<(
-                Arc<dyn lance::deps::datafusion::physical_expr::PhysicalExpr>,
-                String,
-            )> = indices
+        let names = projection.map(|indices| {
+            indices
                 .iter()
-                .map(|&i| {
-                    (
-                        Arc::new(Column::new(self.schema().field(i).name(), i)) as _,
-                        self.schema().field(i).name().clone(),
-                    )
+                .map(|&i| self.schema().field(i).name().clone())
+                .collect::<Vec<_>>()
+        });
+        let plan = self.0.plan(filters, limit, names.as_deref()).await?;
+        let plan = if let Some(names) = names {
+            let produced = plan.schema();
+            let expressions = names
+                .into_iter()
+                .map(|name| {
+                    let at = produced.index_of(&name)?;
+                    Ok((
+                        Arc::new(Column::new(&name, at))
+                            as Arc<dyn lance::deps::datafusion::physical_expr::PhysicalExpr>,
+                        name,
+                    ))
                 })
-                .collect();
+                .collect::<DfResult<Vec<_>>>()?;
             Arc::new(ProjectionExec::try_new(expressions, plan)?) as Arc<dyn ExecutionPlan>
         } else {
             plan
