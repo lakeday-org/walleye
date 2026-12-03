@@ -54,6 +54,8 @@ node refuses to start when that file exists and cannot be read.
 | `WALLEYE_RAM_GB` | `1` | Memory for the whole process, not just the cache. |
 | `WALLEYE_NVME_GB` | `8` | Disk for the cache and the replication log together. |
 | `WALLEYE_MEMTABLE_MB` | `16` | Memtable size for a table without a vector or text index. |
+| `WALLEYE_QUERY_PARTITIONS` | `2` | Threads one SQL query scans and aggregates with. |
+| `WALLEYE_QUERY_TIMEOUT_S` | `60` | How long one SQL query may run before it fails with `query deadline exceeded`. |
 
 The first three are whole-machine numbers. See [budgets](budgets.md) for what
 the node holds back from them.
@@ -69,6 +71,12 @@ Generations are merged in tiers in the background: eight of about the same
 size become one, so a row is rewritten a few times over its life, not on every
 merge. A generation above 128 million rows is never merged again.
 `compact_lsm` on a table still merges every generation into one.
+
+SQL queries get two partitions and sixty seconds by default, which suits
+interactive queries beside a write load. An aggregate over billions of rows
+reads a column from every generation and needs more of both: a node that
+answers such queries sets `WALLEYE_QUERY_PARTITIONS` to about half its cores
+and `WALLEYE_QUERY_TIMEOUT_S` to several minutes.
 
 ## Cluster
 

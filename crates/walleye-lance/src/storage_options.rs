@@ -55,6 +55,14 @@ impl LanceStorageOptions {
         self
     }
 
+    /// Change how many partitions a query runs in and how long it may take,
+    /// keeping the shared runtime.
+    pub fn with_query_limits(mut self, partitions: usize, timeout: Duration) -> Self {
+        self.query_partitions = partitions.max(1);
+        self.query_timeout = timeout;
+        self
+    }
+
     /// Obtain the process-wide query memory and spill authority.
     pub fn query_runtime(&self) -> Option<Arc<RuntimeEnv>> {
         self.query_runtime.clone()

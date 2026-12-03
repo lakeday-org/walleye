@@ -383,13 +383,16 @@ impl Service {
                     ring: ring.clone(),
                     headers: edge::peer_headers(),
                 });
-            let cached = walleye_lance::CachedStorage::from_backend(
+            let mut cached = walleye_lance::CachedStorage::from_backend(
                 cache.clone(),
                 &api.root_uri,
                 params.clone(),
                 peers,
             )
             .await?;
+            cached.storage = cached
+                .storage
+                .with_query_limits(engine::query_partitions(), engine::query_timeout());
             // The ring places cache entries and nothing else. Who owns a table
             // is the ownership record in the bucket; this node's entry in the
             // member list is only where it tells peers to reach it.

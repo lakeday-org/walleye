@@ -431,6 +431,28 @@ pub fn memtable_bytes() -> usize {
             .max(walleye_lance::Table::MEMTABLE_BYTES)
     })
 }
+/// Partitions a SQL query runs in, from `WALLEYE_QUERY_PARTITIONS` (2).
+/// Each partition is a thread scanning and aggregating its share of the
+/// generations, so a full-table aggregate speeds up about linearly with it.
+pub fn query_partitions() -> usize {
+    std::env::var("WALLEYE_QUERY_PARTITIONS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(2)
+        .max(1)
+}
+/// How long a SQL query may run, from `WALLEYE_QUERY_TIMEOUT_S` (60). An
+/// aggregate over billions of rows reads every generation's column and
+/// needs minutes, not the sixty seconds an interactive query gets.
+pub fn query_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        std::env::var("WALLEYE_QUERY_TIMEOUT_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(60)
+            .max(1),
+    )
+}
 struct Stream {
     definition: StreamDefinition,
     config: TableConfig,
