@@ -1,6 +1,14 @@
 //! Combined local cluster member: an opaque Bitr durability service and deployment-local Foyer cache.
 use std::{future::IntoFuture, sync::Arc};
 
+// jemalloc gives each thread its own arenas. The system allocator on macOS
+// takes one process-wide lock for every large allocation and free, and a
+// node moving multi-megabyte cache spans, key-index pages and Arrow buffers
+// queued every async worker on it for tens of seconds at a time.
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // What an image build checks against its label before it pushes: the
     // digest of the source tree this binary was compiled from.

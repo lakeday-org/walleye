@@ -37,6 +37,11 @@ uuid.workspace = true
 chrono.workspace = true
 lance-core = "=11.0.0"
 
+# The system allocator on macOS serializes large allocations and frees on one
+# lock; under ingest every worker queued on it long enough to miss the lease.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.7"
+
 [dev-dependencies]
 walleye-bitr-server = { path = "../walleye-bitr-server" }
 walleye-bitr.workspace = true
