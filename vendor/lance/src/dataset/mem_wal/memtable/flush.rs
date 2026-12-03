@@ -81,7 +81,9 @@ pub struct CompactionResult {
 }
 
 mod overlap;
-pub use overlap::{OverlapVerification, PK_FILTER_FILE, PK_OVERLAP_FILE, PkOverlap};
+pub use overlap::{
+    OverlapVerification, PK_FILTER_FILE, PK_OVERLAP_FILE, PROBE_CHECK_BUDGET, PkOverlap,
+};
 pub(crate) use overlap::{generation_key, load_pk_overlap};
 
 /// A generation's exact key bloom: built from the rows it holds, sized to
@@ -250,6 +252,20 @@ impl Compactor {
     /// older generation also holds. See [`MemTableFlusher::verify_overlaps`].
     pub async fn verify_overlaps(&self) -> Result<OverlapVerification> {
         self.flusher.verify_overlaps(&self.pk_columns).await
+    }
+
+    /// Record only the generations cheap to probe. See
+    /// [`MemTableFlusher::probe_overlaps`].
+    pub async fn probe_overlaps(&self, max_checks: u64) -> Result<OverlapVerification> {
+        self.flusher
+            .probe_overlaps(&self.pk_columns, max_checks)
+            .await
+    }
+
+    /// Record every generation left without one in an ordered pass. See
+    /// [`MemTableFlusher::order_overlaps`].
+    pub async fn order_overlaps(&self) -> Result<OverlapVerification> {
+        self.flusher.order_overlaps(&self.pk_columns).await
     }
 
     pub async fn sstable_count(&self) -> Result<usize> {

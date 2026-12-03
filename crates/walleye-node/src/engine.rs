@@ -456,6 +456,8 @@ struct Stream {
     /// One overlap verification in flight at a time, spaced by
     /// VERIFY_INTERVAL.
     verifying: std::sync::atomic::AtomicBool,
+    /// One ordered overlap pass in flight at a time, beside the probes.
+    ordering: std::sync::atomic::AtomicBool,
     last_verify: Mutex<Option<Instant>>,
     /// When rows were last appended, until the memtable holding them is
     /// sealed by [`Engine::maintain`].
@@ -740,7 +742,11 @@ impl Stream {
     }
     /// Whether background work holds this stream: it is busy, not idle.
     fn maintaining(&self) -> bool {
-        self.compacting.load(Ordering::Acquire) || self.verifying.load(Ordering::Acquire)
+        self.compacting.load(Ordering::Acquire) || self.reading_generations()
+    }
+    /// Whether an overlap pass is reading the generations it started with.
+    fn reading_generations(&self) -> bool {
+        self.verifying.load(Ordering::Acquire) || self.ordering.load(Ordering::Acquire)
     }
     /// The open table, held alone, opening it first if needed.
     async fn table(&self) -> Result<RwLockMappedWriteGuard<'_, Table>, Error> {
@@ -1103,6 +1109,7 @@ impl Engine {
                 lease: Mutex::new(None),
                 last_compaction: Mutex::new(None),
                 verifying: std::sync::atomic::AtomicBool::new(false),
+                ordering: std::sync::atomic::AtomicBool::new(false),
                 last_verify: Mutex::new(None),
                 last_append: std::sync::Mutex::new(None),
                 seq: Mutex::new(None),
@@ -2067,6 +2074,12 @@ impl Engine {
     /// Spawn one background overlap verification per table, recording for
     /// each generation without one how many of its keys older generations
     /// hold, so scans and counts can skip the generations that share none.
+    ///
+    /// New generations are probed against the older ones' blooms once a
+    /// minute. Any too costly to probe, such as a large merge of generations
+    /// that had no record yet, are left to an ordered pass over every key
+    /// index, which runs beside the probes so new generations keep getting
+    /// their records while it does.
     async fn maybe_verify(&self, stream: &Arc<Stream>) {
         {
             let last = stream.last_verify.lock().await;
@@ -2080,24 +2093,16 @@ impl Engine {
         let stream = stream.clone();
         tokio::spawn(async move {
             let started = Instant::now();
-            let outcome = verify_stream(&stream).await;
+            let outcome = verify_stream(&stream, OverlapPass::Probe).await;
             *stream.last_verify.lock().await = Some(Instant::now());
             stream.verifying.store(false, Ordering::Release);
-            match outcome {
-                Ok(Some(report)) if report != Default::default() => eprintln!(
-                    "walleye.storage overlap stream={} probed={} ordered={} filters={} unverified={} elapsed_ms={}",
-                    stream.definition.name,
-                    report.probed,
-                    report.ordered,
-                    report.filters,
-                    report.unverified,
-                    started.elapsed().as_millis()
-                ),
-                Ok(_) => {}
-                Err(error) => eprintln!(
-                    "walleye.storage overlap stream={} outcome=error error={}",
-                    stream.definition.name, error
-                ),
+            let backlog = matches!(&outcome, Ok(Some(report)) if report.unverified > 0);
+            log_overlap(&stream, outcome, started);
+            if backlog && !stream.ordering.swap(true, Ordering::AcqRel) {
+                let started = Instant::now();
+                let outcome = verify_stream(&stream, OverlapPass::Ordered).await;
+                stream.ordering.store(false, Ordering::Release);
+                log_overlap(&stream, outcome, started);
             }
         });
     }
@@ -2890,7 +2895,7 @@ async fn compact_stream(
         // An overlap verification reads every generation it started with,
         // for as long as an hour on a large table, so the generations this
         // merge replaced stay until it ends.
-        while held.verifying.load(Ordering::Acquire) {
+        while held.reading_generations() {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         }
         if let Err(error) = compactor.delete_generations(&merged).await {
@@ -2932,14 +2937,14 @@ async fn maybe_flush_idle(stream: &Arc<Stream>) {
         }
     }
     // Freezing holds the writer alone; anything using it now is not idle.
-    let Ok(table) = stream.table.try_write() else {
+    let Ok(guard) = stream.table.try_write() else {
         return;
     };
-    let Some(table) = table.as_ref() else {
+    let Some(table) = guard.as_ref() else {
         return;
     };
     let sealed = table.seal().await;
-    drop(table);
+    drop(guard);
     // An append between the check and the seal landed in the memtable just
     // sealed or in the next one, which its own timestamp covers.
     {
@@ -2972,11 +2977,41 @@ async fn maybe_flush_idle(stream: &Arc<Stream>) {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlapPass {
+    /// Generations cheap to probe against the older ones' blooms.
+    Probe,
+    /// Every generation left, in one pass over every key index.
+    Ordered,
+}
+fn log_overlap(
+    stream: &Stream,
+    outcome: Result<Option<walleye_lance::OverlapVerification>, Error>,
+    started: Instant,
+) {
+    match outcome {
+        Ok(Some(report)) if report != Default::default() => eprintln!(
+            "walleye.storage overlap stream={} probed={} ordered={} filters={} unverified={} elapsed_ms={}",
+            stream.definition.name,
+            report.probed,
+            report.ordered,
+            report.filters,
+            report.unverified,
+            started.elapsed().as_millis()
+        ),
+        Ok(_) => {}
+        Err(error) => eprintln!(
+            "walleye.storage overlap stream={} outcome=error error={}",
+            stream.definition.name, error
+        ),
+    }
+}
 /// Record overlaps for an open table's unverified generations. `None` when
-/// the table is closed, has no compactor, or the memory for the pass is not
-/// free now.
+/// the table is closed, has no compactor, or the memory for an ordered pass
+/// is not free now.
 async fn verify_stream(
     stream: &Arc<Stream>,
+    pass: OverlapPass,
 ) -> Result<Option<walleye_lance::OverlapVerification>, Error> {
     let (compactor, rows) = {
         let Some(table) = stream.current().await else {
@@ -2994,6 +3029,13 @@ async fn verify_stream(
     let Some(compactor) = compactor else {
         return Ok(None);
     };
+    if pass == OverlapPass::Probe {
+        return Ok(Some(
+            compactor
+                .probe_overlaps(walleye_lance::PROBE_CHECK_BUDGET)
+                .await?,
+        ));
+    }
     // A pass over generations whose blooms are weak builds a strong one for
     // each, about four bytes a key, held until the pass ends.
     let _lease = match stream.resources.reserve_memory(
@@ -3009,7 +3051,7 @@ async fn verify_stream(
             return Ok(None);
         }
     };
-    Ok(Some(compactor.verify_overlaps().await?))
+    Ok(Some(compactor.order_overlaps().await?))
 }
 /// Reorder and validate a client batch against the table schema, adding the
 /// hidden content-hash key when the table has one.

@@ -136,7 +136,7 @@ pub use index::MemIndexKind;
 pub use manifest::ShardManifestStore;
 pub use memtable::flush::{
     CompactionResult, Compactor, MAX_COMPACTION_ROWS, OrphanSweep, OverlapVerification,
-    PK_BLOOM_FILE, PkOverlap,
+    PK_BLOOM_FILE, PROBE_CHECK_BUDGET, PkOverlap,
 };
 pub use memtable::scanner::MemTableScanner;
 pub use scanner::{LsmDataSource, LsmGeneration, LsmScanner, ShardSnapshot};

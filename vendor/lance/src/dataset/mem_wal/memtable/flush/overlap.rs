@@ -226,6 +226,11 @@ impl Generation {
     }
 }
 
+/// Bloom checks, rows times older generations, past which
+/// [`MemTableFlusher::verify_overlaps`] leaves a generation to the ordered
+/// pass: about a minute of probing.
+pub const PROBE_CHECK_BUDGET: u64 = 4_000_000_000;
+
 /// Batches the probe holds at once, each probed on a blocking thread.
 const PROBE_BATCHES_IN_FLIGHT: usize = 8;
 
@@ -259,12 +264,91 @@ impl MemTableFlusher {
     /// covers only generations. A generation flushed during the call is left
     /// for the next one.
     pub async fn verify_overlaps(&self, pk_columns: &[String]) -> Result<OverlapVerification> {
+        let mut report = self.probe_overlaps(pk_columns, PROBE_CHECK_BUDGET).await?;
+        if report.unverified > 0 {
+            let ordered = self.order_overlaps(pk_columns).await?;
+            report.ordered = ordered.ordered;
+            report.filters = ordered.filters;
+            report.unverified = ordered.unverified;
+        }
+        Ok(report)
+    }
+
+    /// Record the generations whose keys are cheap to probe against every
+    /// older generation's bloom: those whose older generations all have strong
+    /// blooms, and whose rows times older generations is at most
+    /// `max_checks`. The rest are counted as unverified, for
+    /// [`Self::order_overlaps`].
+    pub async fn probe_overlaps(
+        &self,
+        pk_columns: &[String],
+        max_checks: u64,
+    ) -> Result<OverlapVerification> {
         let mut report = OverlapVerification::default();
-        if pk_columns.is_empty() {
+        let Some((generations, unknown)) = self.unrecorded_generations(pk_columns).await? else {
+            return Ok(report);
+        };
+        if self.open_base().await?.count_rows(None).await? > 0 {
+            report.unverified = unknown.len();
             return Ok(report);
         }
-        let Some(manifest) = self.manifest_store.read_latest().await? else {
+        // How many generations from the oldest have strong blooms.
+        let strong = generations
+            .iter()
+            .position(|g| !g.strong())
+            .unwrap_or(generations.len());
+        for &at in &unknown {
+            let checks = generations[at].rows.saturating_mul(at as u64);
+            // A generation with a weak bloom of its own is left to the ordered
+            // pass, which writes it a strong filter: newer generations can
+            // only be probed against strong blooms.
+            if at > strong || !generations[at].strong() || checks > max_checks {
+                report.unverified += 1;
+                continue;
+            }
+            let older: Vec<GenMembership> = generations[..at]
+                .iter()
+                .rev()
+                .map(|g| g.membership.clone())
+                .collect();
+            let overlap = probe_overlap(&generations[at], &older, pk_columns).await?;
+            self.write_pk_overlap(&generations[at].uri, overlap).await?;
+            report.probed += 1;
+        }
+        Ok(report)
+    }
+
+    /// Record every generation without a record in one ordered pass over every
+    /// key index, writing a strong filter for each whose bloom is weak. It
+    /// reads every key the shard holds, so it suits a backlog that probing
+    /// would take longer over.
+    pub async fn order_overlaps(&self, pk_columns: &[String]) -> Result<OverlapVerification> {
+        let mut report = OverlapVerification::default();
+        let Some((generations, unknown)) = self.unrecorded_generations(pk_columns).await? else {
             return Ok(report);
+        };
+        if self.open_base().await?.count_rows(None).await? > 0 {
+            report.unverified = unknown.len();
+            return Ok(report);
+        }
+        let (ordered, filters) = self.ordered_overlaps(&generations, pk_columns).await?;
+        report.ordered = ordered;
+        report.filters = filters;
+        report.unverified = unknown.len() - ordered;
+        Ok(report)
+    }
+
+    /// Every generation, oldest first, and the positions of those without a
+    /// record. `None` when there is nothing to record.
+    async fn unrecorded_generations(
+        &self,
+        pk_columns: &[String],
+    ) -> Result<Option<(Vec<Generation>, Vec<usize>)>> {
+        if pk_columns.is_empty() {
+            return Ok(None);
+        }
+        let Some(manifest) = self.manifest_store.read_latest().await? else {
+            return Ok(None);
         };
         let mut sstables = manifest.sstables.clone();
         sstables.sort_by_key(|s| s.generation);
@@ -274,7 +358,7 @@ impl MemTableFlusher {
             .iter()
             .all(|sstable| cached_pk_overlap(&self.generation_uri(sstable)).is_some())
         {
-            return Ok(report);
+            return Ok(None);
         }
         let generations: Vec<Generation> = futures::stream::iter(sstables)
             .map(|sstable| async move { self.open_for_overlap(&sstable, pk_columns).await })
@@ -284,31 +368,7 @@ impl MemTableFlusher {
         let unknown: Vec<usize> = (0..generations.len())
             .filter(|&i| generations[i].overlap.is_none())
             .collect();
-        let Some(&newest_unknown) = unknown.last() else {
-            return Ok(report);
-        };
-        if self.open_base().await?.count_rows(None).await? > 0 {
-            report.unverified = unknown.len();
-            return Ok(report);
-        }
-        if generations[..newest_unknown].iter().all(Generation::strong) {
-            for &at in &unknown {
-                let older: Vec<GenMembership> = generations[..at]
-                    .iter()
-                    .rev()
-                    .map(|g| g.membership.clone())
-                    .collect();
-                let overlap = probe_overlap(&generations[at], &older, pk_columns).await?;
-                self.write_pk_overlap(&generations[at].uri, overlap).await?;
-                report.probed += 1;
-            }
-        } else {
-            let (ordered, filters) = self.ordered_overlaps(&generations, pk_columns).await?;
-            report.ordered = ordered;
-            report.filters = filters;
-            report.unverified = unknown.len() - ordered;
-        }
-        Ok(report)
+        Ok((!unknown.is_empty()).then_some((generations, unknown)))
     }
 
     async fn open_for_overlap(
@@ -514,7 +574,9 @@ impl MemTableFlusher {
         for ((generation, count), bloom) in
             generations.iter().zip(counted.counts).zip(counted.blooms)
         {
-            if generation.overlap.is_some() {
+            // Records are written once; a probe running beside this pass may
+            // have recorded the generation meanwhile.
+            if generation.overlap.is_some() || cached_pk_overlap(&generation.uri).is_some() {
                 continue;
             }
             if count.keys != generation.rows {

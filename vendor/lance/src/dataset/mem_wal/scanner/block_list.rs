@@ -741,7 +741,7 @@ async fn sidecar_has_files(
 /// Exact key blooms held in memory, so a query plans its block lists without
 /// rereading them. Generations are immutable, so a bloom never goes stale;
 /// the oldest are dropped once the total passes [`PK_BLOOM_CACHE_BYTES`].
-const PK_BLOOM_CACHE_BYTES: usize = 8 << 30;
+const PK_BLOOM_CACHE_BYTES: usize = 16 << 30;
 
 type BloomCell = Arc<tokio::sync::OnceCell<Option<Arc<Sbbf>>>>;
 

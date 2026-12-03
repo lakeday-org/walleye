@@ -38,6 +38,7 @@ pub fn writer_fence_reason(
 pub use lance::arrow::json::JsonSchema;
 pub use lance::dataset::mem_wal::{
     CompactionResult, Compactor, MAX_COMPACTION_ROWS, OrphanSweep, OverlapVerification,
+    PROBE_CHECK_BUDGET,
 };
 pub use sql::{SnapshotSource, TableSnapshot, query, query_with_gathered, sql_table_names};
 pub use storage_options::LanceStorageOptions;

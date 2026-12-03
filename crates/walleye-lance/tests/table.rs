@@ -985,6 +985,10 @@ async fn overlap_records_count_each_key_once_and_reads_stay_exact() {
 
     // Flushed, the new generation is probed against the now strong filters.
     table.checkpoint().await.unwrap();
+    // A generation that would cost more probing than allowed is left for the
+    // ordered pass.
+    let report = compactor.probe_overlaps(10).await.unwrap();
+    assert_eq!((report.probed, report.unverified), (0, 1));
     let report = compactor.verify_overlaps().await.unwrap();
     assert_eq!(
         (report.probed, report.ordered, report.unverified),
