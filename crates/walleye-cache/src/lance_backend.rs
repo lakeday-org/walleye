@@ -434,7 +434,25 @@ impl LanceFoyerCacheBackend {
     async fn build_cache(
         config: &LanceCacheConfig,
     ) -> std::result::Result<HybridCache<FoyerKey, FoyerEntry>, LanceCacheError> {
-        let device = FileDeviceBuilder::new(config.dir.join("cache.bin"))
+        let path = config.dir.join("cache.bin");
+        // Foyer treats every block past the file's length as given back by a
+        // live shrink and never uses it, so a file left by a smaller budget,
+        // or by a shrink before a restart, would cap the cache for good while
+        // the budget counts the whole of it. This process starts with the
+        // whole budget, so the file is sized to it. Growing a sparse file
+        // writes nothing, and the blocks it adds read as empty on recovery.
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+            let length = file
+                .metadata()
+                .map_err(|error| LanceCacheError::Foyer(error.to_string()))?
+                .len();
+            let capacity = config.capacity_bytes as u64;
+            if length != 0 && length != capacity {
+                file.set_len(capacity)
+                    .map_err(|error| LanceCacheError::Foyer(error.to_string()))?;
+            }
+        }
+        let device = FileDeviceBuilder::new(path)
             .with_capacity(config.capacity_bytes)
             .build()
             .map_err(|error| LanceCacheError::Foyer(error.to_string()))?;

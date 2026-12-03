@@ -34,9 +34,22 @@ allows 128 reads of the bucket in flight at once. Object storage answers in
 tens to hundreds of milliseconds whatever the size, so the number of requests
 in flight decides a cold scan's speed far more than the bandwidth does.
 
+A generation's files are written once and never change, so the node caches
+them as it uploads them. Rows flushed or merged on this node are read back from
+local disk without asking the bucket for them, which keeps a table that is
+being loaded warm instead of cold. Only files under a generation's directory
+are cached this way. Manifests change, so they are always read from the bucket.
+
 The write-ahead log is the exception. Its entries are read once, on replay,
 and go straight to the bucket without passing through the cache, so a replay
 does not evict what queries use.
+
+## Resizing the disk
+
+The cache is one file, `cache.bin`, sized to the disk budget. Raising or
+lowering `WALLEYE_NVME_GB` resizes the file at the next start and keeps what
+it holds, so a resize costs no warm data. The file is sparse: it takes disk as
+blocks are cached, not all at once, so leave room for it to reach its budget.
 
 ## The real limit is how many tables stay open
 
@@ -85,6 +98,12 @@ When it does not clear, the remedies are:
 - move up a tier;
 - drop a table you no longer need, which frees its memory at once rather than
   in five minutes.
+
+A table whose generations are being merged or checked is not idle either.
+Every open table is merged and checked once a minute whether or not anything
+writes to it, so the last generations of a load are merged after the load
+stops. A merge that found work keeps its table open for another five minutes;
+once there is nothing left to merge or check, the table closes as usual.
 
 Any query or insert resets a table's idle clock. A workload that touches every
 table every minute never lets one go idle, so nothing is ever released and
