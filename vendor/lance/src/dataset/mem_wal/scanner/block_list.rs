@@ -22,6 +22,7 @@ use std::sync::{Arc, LazyLock};
 use arrow_array::Array;
 use datafusion::common::ScalarValue;
 use futures::TryStreamExt;
+use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::{Error, Result};
 
 use lance_index::metrics::NoOpMetricsCollector;
@@ -37,6 +38,7 @@ use super::data_source::{FreshTierWatermark, LsmDataSource, LsmGeneration};
 use super::exec::validate_pk_types;
 use super::sstable_cache::{DatasetCache, open_sstable};
 use crate::dataset::Dataset;
+use crate::dataset::mem_wal::PK_BLOOM_FILE;
 use crate::dataset::mem_wal::index::encode_pk_tuple;
 use crate::dataset::mem_wal::util::PK_INDEX_DIR;
 use crate::dataset::mem_wal::write::{BatchStore, IndexStore};
@@ -59,8 +61,15 @@ pub enum GenMembership {
         /// Inclusive visible row watermark; `None` when no rows are visible.
         max_visible_row: Option<u64>,
     },
-    /// Probe the SSTable's standalone on-disk PK BTree.
-    OnDisk(Arc<dyn ScalarIndex>),
+    /// Probe the SSTable's standalone on-disk PK BTree, after its exact key
+    /// bloom when it has one.
+    OnDisk {
+        index: Arc<dyn ScalarIndex>,
+        /// The generation's [`PK_BLOOM_FILE`], when it was written with one.
+        /// A key it rules out is not in the generation, so the BTree probe,
+        /// a page read per batch, is skipped for it.
+        bloom: Option<Arc<Sbbf>>,
+    },
 }
 
 impl GenMembership {
@@ -74,7 +83,7 @@ impl GenMembership {
                 index_store,
                 max_visible_row,
             } => Ok(max_visible_row.is_some_and(|max| index_store.pk_contains_key(key, max))),
-            Self::OnDisk(index) => {
+            Self::OnDisk { index, .. } => {
                 let result = index
                     .search(&SargableQuery::Equals(key.clone()), &NoOpMetricsCollector)
                     .await
@@ -100,7 +109,7 @@ impl GenMembership {
                 .iter()
                 .map(|key| max_visible_row.is_some_and(|max| index_store.pk_contains_key(key, max)))
                 .collect()),
-            Self::OnDisk(index) => {
+            Self::OnDisk { index, .. } => {
                 // The flushed PK sidecar is always a BTree (built via
                 // `PK_BTREE_REGISTRY`); downcast to reach the batched probe.
                 let btree = index.as_any().downcast_ref::<BTreeIndex>().ok_or_else(|| {
@@ -114,6 +123,19 @@ impl GenMembership {
         }
     }
 
+    /// Whether this generation may contain the key whose
+    /// [`compute_pk_hash`](super::exec::compute_pk_hash) is `hash`. `false`
+    /// is certain; `true` means probe. Only an on-disk generation with an
+    /// exact bloom ever answers `false`.
+    pub fn may_contain(&self, hash: u64) -> bool {
+        match self {
+            Self::OnDisk {
+                bloom: Some(bloom), ..
+            } => bloom.check_hash(hash),
+            _ => true,
+        }
+    }
+
     /// Whether this generation has no (visible) membership — used to skip adding
     /// an empty blocked set. An SSTable always has rows (flush rejects
     /// an empty memtable), so it is never empty.
@@ -123,7 +145,7 @@ impl GenMembership {
                 index_store,
                 max_visible_row,
             } => max_visible_row.is_none() || index_store.pk_is_empty(),
-            Self::OnDisk(_) => false,
+            Self::OnDisk { .. } => false,
         }
     }
 }
@@ -534,20 +556,21 @@ async fn open_pk_index(
         Arc::new(index_cache.clone()),
     ));
 
+    let bloom = load_pk_bloom(&dataset).await?;
     let plugin = PK_BTREE_REGISTRY.get_plugin_by_name("BTree")?;
     // Cache the opened index in the session cache (mirrors `open_scalar_index`).
     if let Some(index) = plugin
         .get_from_cache(store.clone(), None, &index_cache)
         .await?
     {
-        return Ok(GenMembership::OnDisk(index));
+        return Ok(GenMembership::OnDisk { index, bloom });
     }
     let details = prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default())
         .map_err(|e| Error::io(e.to_string()))?;
     match plugin.load_index(store, &details, None, &index_cache).await {
         Ok(index) => {
             plugin.put_in_cache(&index_cache, index.clone()).await?;
-            Ok(GenMembership::OnDisk(index))
+            Ok(GenMembership::OnDisk { index, bloom })
         }
         Err(error)
             if error.is_not_found()
@@ -573,6 +596,25 @@ async fn sidecar_has_files(
         Ok(None) => Ok(false),
         Err(object_store::Error::NotFound { .. }) => Ok(false),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// The generation's exact key bloom, or `None` for a generation written
+/// before it had one.
+async fn load_pk_bloom(dataset: &Dataset) -> Result<Option<Arc<Sbbf>>> {
+    let path = dataset.base.clone().join(PK_BLOOM_FILE);
+    use object_store::ObjectStoreExt;
+    match dataset.object_store.inner.get(&path).await {
+        Ok(result) => {
+            let bytes = result
+                .bytes()
+                .await
+                .map_err(|e| Error::io(format!("read {path}: {e}")))?;
+            let bloom = Sbbf::new(&bytes).map_err(|e| Error::io(format!("read {path}: {e:?}")))?;
+            Ok(Some(Arc::new(bloom)))
+        }
+        Err(object_store::Error::NotFound { .. }) => Ok(None),
+        Err(e) => Err(Error::io(format!("read {path}: {e}"))),
     }
 }
 

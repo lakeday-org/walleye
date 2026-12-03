@@ -9,6 +9,7 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use lance_core::cache::LanceCache;
+use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
 use lance_index::IndexType;
@@ -75,6 +76,27 @@ pub struct CompactionResult {
     pub merged: Vec<SsTable>,
     pub output: SsTable,
     pub rows: usize,
+}
+
+/// A generation's exact key bloom: built from the rows it holds, sized to
+/// them, and hashed with [`compute_pk_hash`], as the scanner hashes the keys
+/// it checks. Only a bloom written under this name is trusted to say a key is
+/// absent; the memtable's running bloom is sized for a few thousand keys and
+/// hashes only some key types, so it cannot be.
+pub const PK_BLOOM_FILE: &str = "pk_bloom.bin";
+
+/// False-positive rate of [`PK_BLOOM_FILE`]: about ten bits a key.
+const PK_BLOOM_FPP: f64 = 0.01;
+
+fn pk_bloom(batches: &[RecordBatch], pk_indices: &[usize], rows: usize) -> Result<Sbbf> {
+    let mut bloom = Sbbf::with_ndv_fpp(rows.max(1024) as u64, PK_BLOOM_FPP)
+        .map_err(|e| Error::io(format!("bloom filter: {e:?}")))?;
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            bloom.insert_hash(compute_pk_hash(batch, pk_indices, row));
+        }
+    }
+    Ok(bloom)
 }
 
 /// The most rows one compaction writes. A generation that would need a
@@ -354,7 +376,7 @@ impl MemTableFlusher {
             memtable.batch_count()
         );
 
-        let (rows_flushed, deleted) = self.write_data_file(&gen_path, memtable).await?;
+        let (rows_flushed, deleted, pk_bloom) = self.write_data_file(&gen_path, memtable).await?;
 
         // Persist the within-generation deletion vector so the
         // SSTable exposes newest-per-PK on every read path.
@@ -364,8 +386,7 @@ impl MemTableFlusher {
             self.finalize_generation(&dataset, &deleted, None).await?;
         }
 
-        let bloom_path = gen_path.clone().join("bloom_filter.bin");
-        self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
+        self.write_generation_blooms(&gen_path, pk_bloom.as_ref(), memtable.bloom_filter())
             .await?;
 
         // Write the standalone primary-key dedup sidecar. A primary key needs
@@ -414,18 +435,18 @@ impl MemTableFlusher {
         &self,
         path: &Path,
         memtable: &MemTable,
-    ) -> Result<(usize, RoaringBitmap)> {
+    ) -> Result<(usize, RoaringBitmap, Option<Sbbf>)> {
         use arrow_array::RecordBatchIterator;
 
         use crate::dataset::WriteParams;
 
         if memtable.row_count() == 0 {
-            return Ok((0, RoaringBitmap::new()));
+            return Ok((0, RoaringBitmap::new(), None));
         }
 
         let batches = memtable.scan_batches().await?;
         if batches.is_empty() {
-            return Ok((0, RoaringBitmap::new()));
+            return Ok((0, RoaringBitmap::new(), None));
         }
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
 
@@ -436,8 +457,8 @@ impl MemTableFlusher {
             .iter()
             .map(|f| f.name.clone())
             .collect();
-        let deleted = if pk_columns.is_empty() {
-            RoaringBitmap::new()
+        let (deleted, bloom) = if pk_columns.is_empty() {
+            (RoaringBitmap::new(), None)
         } else {
             let schema = batches[0].schema();
             // Match the read-path contract (create_dedup_plan): unsupported PK
@@ -455,7 +476,10 @@ impl MemTableFlusher {
                     })
                 })
                 .collect::<Result<Vec<usize>>>()?;
-            compute_dedup_deletions(&batches, &pk_indices)
+            (
+                compute_dedup_deletions(&batches, &pk_indices),
+                Some(pk_bloom(&batches, &pk_indices, total_rows)?),
+            )
         };
 
         let uri = self.path_to_uri(path);
@@ -479,7 +503,7 @@ impl MemTableFlusher {
         };
         Dataset::write(reader, &uri, Some(write_params)).await?;
 
-        Ok((total_rows, deleted))
+        Ok((total_rows, deleted, bloom))
     }
 
     /// Persist the within-generation deletion vector (and any indexes) onto the
@@ -549,6 +573,29 @@ impl MemTableFlusher {
         Ok(())
     }
 
+    /// Write a generation's key blooms. `exact` is built from the rows the
+    /// generation holds, sized to them and hashed as the scanner hashes
+    /// keys; it is written as both the point-lookup bloom and the
+    /// [`PK_BLOOM_FILE`] that the scan's block filter trusts to skip probes.
+    /// Without a primary key there is only the memtable's own bloom.
+    async fn write_generation_blooms(
+        &self,
+        gen_path: &Path,
+        exact: Option<&Sbbf>,
+        fallback: &Sbbf,
+    ) -> Result<()> {
+        self.write_bloom_filter(
+            &gen_path.clone().join("bloom_filter.bin"),
+            exact.unwrap_or(fallback),
+        )
+        .await?;
+        if let Some(exact) = exact {
+            self.write_bloom_filter(&gen_path.clone().join(PK_BLOOM_FILE), exact)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Flush the MemTable to storage with indexes.
     ///
     /// See [`MemTableFlusher::flush`] for `covered_wal_entry_position`
@@ -607,7 +654,7 @@ impl MemTableFlusher {
             memtable.batch_count()
         );
 
-        let (total_rows, deleted) = self.write_data_file(&gen_path, memtable).await?;
+        let (total_rows, deleted, pk_bloom) = self.write_data_file(&gen_path, memtable).await?;
 
         // Open the dataset once for all index building. Dataset::write already
         // created a v1 manifest with the fragment data.
@@ -694,8 +741,7 @@ impl MemTableFlusher {
         self.finalize_generation(&dataset, &deleted, Some(all_indexes))
             .await?;
 
-        let bloom_path = gen_path.clone().join("bloom_filter.bin");
-        self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
+        self.write_generation_blooms(&gen_path, pk_bloom.as_ref(), memtable.bloom_filter())
             .await?;
 
         // Warm before commit (zero cold window); no-op without a warmer.
@@ -1275,7 +1321,6 @@ impl MemTableFlusher {
         use crate::index::vector::VectorIndexParams;
         use arrow_array::BooleanArray;
         use futures::TryStreamExt;
-        use lance_core::utils::bloomfilter::sbbf::Sbbf;
         use lance_index::vector::{ivf::IvfBuildParams, sq::builder::SQBuildParams};
         use std::collections::HashSet;
 
@@ -1531,7 +1576,7 @@ impl MemTableFlusher {
 
             if has_pk {
                 self.create_pk_index(&gen_path, Some(&registry)).await?;
-                self.write_bloom_filter(&gen_path.clone().join("bloom_filter.bin"), &bloom)
+                self.write_generation_blooms(&gen_path, Some(&bloom), &bloom)
                     .await?;
             }
         }

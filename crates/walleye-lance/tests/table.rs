@@ -556,3 +556,100 @@ async fn column_compression_applies_unless_a_column_says_otherwise() {
         "compressed {compressed} bytes vs uncompressed {uncompressed}"
     );
 }
+
+/// Reads across generations drop a row any newer generation rewrote, using
+/// each generation's exact key bloom to skip probes it rules out. Keyed on
+/// an unsigned integer, which the memtable's running bloom never hashed, so
+/// a bloom built from it would wrongly rule rewritten keys out.
+#[tokio::test]
+async fn reads_across_generations_keep_only_the_newest_row_per_key() {
+    use arrow_array::UInt64Array;
+    let d = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("v", DataType::Utf8, true),
+    ]));
+    let config = TableConfig::new(
+        "newest",
+        format!("file://{}/newest", d.path().display()),
+        schema.clone(),
+        vec!["id".into()],
+    )
+    .unwrap();
+    let mut table = Table::open(
+        config,
+        LanceStorageOptions::default(),
+        LanceDurability::ObjectStore,
+    )
+    .await
+    .unwrap();
+    let rows = |ids: std::ops::Range<u64>, v: &str| {
+        let n = ids.end - ids.start;
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(ids.collect::<Vec<_>>())),
+                Arc::new(StringArray::from(vec![v; n as usize])),
+            ],
+        )
+        .unwrap()
+    };
+    // Four generations, the later ones rewriting parts of the earlier.
+    for (ids, v) in [
+        (0..3000, "a"),
+        (3000..6000, "b"),
+        (1000..2000, "c"),
+        (5500..6500, "d"),
+    ] {
+        table.append(vec![rows(ids, v)]).await.unwrap();
+        table.checkpoint().await.unwrap();
+    }
+    // And a memtable on top rewriting a few more.
+    table.append(vec![rows(0..10, "e")]).await.unwrap();
+
+    let generations = table.lsm_stats().await.unwrap().sstables;
+    assert_eq!(generations.len(), 4);
+    let blooms = walk(&d.path().join("newest"))
+        .into_iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == "pk_bloom.bin"))
+        .count();
+    assert_eq!(
+        blooms,
+        generations.len(),
+        "every generation has an exact bloom"
+    );
+
+    let mut seen = std::collections::BTreeMap::new();
+    for b in table.scan(None, 100_000).await.unwrap().iter() {
+        let ids = b
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let vs = b
+            .column_by_name("v")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for i in 0..b.num_rows() {
+            assert!(
+                seen.insert(ids.value(i), vs.value(i).to_string()).is_none(),
+                "id {} once",
+                ids.value(i)
+            );
+        }
+    }
+    assert_eq!(seen.len(), 6500);
+    for (id, v) in &seen {
+        let expected = match id {
+            0..10 => "e",
+            1000..2000 => "c",
+            5500.. => "d",
+            3000.. => "b",
+            _ => "a",
+        };
+        assert_eq!(v, expected, "id {id}");
+    }
+}
