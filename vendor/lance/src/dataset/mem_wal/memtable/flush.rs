@@ -234,6 +234,9 @@ pub struct OrphanSweep {
     pub bytes: u64,
 }
 
+/// Batches a merge's key thread may fall behind the writer by.
+const KEY_BATCHES_IN_FLIGHT: usize = 64;
+
 /// Generations a merge opens at once while it plans: each open is a few
 /// object-store round trips, and a tier can name hundreds of generations.
 const GENERATION_OPENS_IN_FLIGHT: usize = 16;
@@ -1476,29 +1479,20 @@ impl MemTableFlusher {
 
         // The rows stream from the scan to the new generation without being
         // held, so a merge's memory is its key index and bloom filter, not
-        // its rows. Both are built from each batch as it passes, in the order
-        // the writer stores the rows, which is what the key index's row
-        // offsets refer to.
+        // its rows. Both are built on a thread of their own from each batch
+        // as it passes, in the order the writer stores the rows, which is
+        // what the key index's row offsets refer to. Inserting a key costs
+        // microseconds, so built inline it would hold every batch on its way
+        // to the writer for most of the merge.
         struct Keys {
             registry: super::super::index::IndexStore,
             bloom: Sbbf,
-            offset: u64,
             rows: usize,
         }
         let pk_indices = pk_columns
             .iter()
             .map(|c| storage_schema.index_of(c))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let keys = {
-            let registry = super::super::index::IndexStore::new();
-            Arc::new(std::sync::Mutex::new(Keys {
-                registry,
-                bloom: Sbbf::with_ndv_fpp(input_rows.max(8192), 0.00057)
-                    .map_err(|e| Error::io(format!("bloom filter: {e:?}")))?,
-                offset: 0,
-                rows: 0,
-            }))
-        };
         let pk_field_ids = {
             let template = self.open_generation(&template_uri).await?;
             let lance_schema = template.schema();
@@ -1512,23 +1506,43 @@ impl MemTableFlusher {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
-        if !pk_columns.is_empty() {
-            keys.lock()
-                .map_err(|_| Error::io("compaction key index poisoned"))?
-                .registry
-                .enable_pk_index(&pk_field_ids);
-        }
-        let conform_schema = storage_schema.clone();
-        let sink = keys.clone();
         let has_pk = !pk_columns.is_empty();
+        let (key_batches, mut key_rx) =
+            tokio::sync::mpsc::channel::<RecordBatch>(KEY_BATCHES_IN_FLIGHT);
+        let keys = {
+            let mut registry = super::super::index::IndexStore::new();
+            if has_pk {
+                registry.enable_pk_index(&pk_field_ids);
+            }
+            let mut bloom = Sbbf::with_ndv_fpp(input_rows.max(8192), 0.00057)
+                .map_err(|e| Error::io(format!("bloom filter: {e:?}")))?;
+            let pk_indices = pk_indices.clone();
+            tokio::task::spawn_blocking(move || -> Result<Keys> {
+                let mut rows = 0usize;
+                while let Some(batch) = key_rx.blocking_recv() {
+                    if has_pk {
+                        registry.insert(&batch, rows as u64)?;
+                        for row in 0..batch.num_rows() {
+                            bloom.insert_hash(compute_pk_hash(&batch, &pk_indices, row));
+                        }
+                    }
+                    rows += batch.num_rows();
+                }
+                Ok(Keys {
+                    registry,
+                    bloom,
+                    rows,
+                })
+            })
+        };
+        let conform_schema = storage_schema.clone();
         let rows_stream = scanner
             .try_into_stream()
             .await?
             .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))
             .and_then(move |batch| {
                 let schema = conform_schema.clone();
-                let sink = sink.clone();
-                let pk_indices = pk_indices.clone();
+                let key_batches = key_batches.clone();
                 async move {
                     let mut cols = Vec::with_capacity(schema.fields().len());
                     for field in schema.fields() {
@@ -1546,23 +1560,11 @@ impl MemTableFlusher {
                         }
                     }
                     let out = RecordBatch::try_new(schema, cols)?;
-                    let mut keys = sink.lock().map_err(|_| {
+                    key_batches.send(out.clone()).await.map_err(|_| {
                         datafusion::error::DataFusionError::Execution(
-                            "compaction key index poisoned".into(),
+                            "compaction key index stopped".into(),
                         )
                     })?;
-                    if has_pk {
-                        let offset = keys.offset;
-                        keys.registry.insert(&out, offset).map_err(|e| {
-                            datafusion::error::DataFusionError::External(Box::new(e))
-                        })?;
-                        for row in 0..out.num_rows() {
-                            keys.bloom
-                                .insert_hash(compute_pk_hash(&out, &pk_indices, row));
-                        }
-                    }
-                    keys.offset += out.num_rows() as u64;
-                    keys.rows += out.num_rows();
                     Ok(out)
                 }
             });
@@ -1599,19 +1601,15 @@ impl MemTableFlusher {
             .await?;
         stage("scan_and_write");
         let mut dataset = self.open_generation(&uri).await?;
-        let (rows, registry, bloom) = {
-            let mut keys = keys
-                .lock()
-                .map_err(|_| Error::io("compaction key index poisoned"))?;
-            let registry =
-                std::mem::replace(&mut keys.registry, super::super::index::IndexStore::new());
-            let bloom = std::mem::replace(
-                &mut keys.bloom,
-                Sbbf::with_ndv_fpp(8192, 0.00057)
-                    .map_err(|e| Error::io(format!("bloom filter: {e:?}")))?,
-            );
-            (keys.rows, registry, bloom)
-        };
+        // The stream, and with it the last sender, is gone once the write
+        // returns, so the key thread has seen every row.
+        let Keys {
+            registry,
+            bloom,
+            rows,
+        } = keys
+            .await
+            .map_err(|e| Error::io(format!("compaction key index: {e}")))??;
 
         if rows > 0 {
             for config in index_configs {
@@ -1662,7 +1660,6 @@ impl MemTableFlusher {
         // MAX_COMPACTION_ROWS of them, and freeing it takes minutes. Freed
         // here it would hold an async worker, and the merge, that long.
         drop(tokio::task::spawn_blocking(move || drop(registry)));
-        drop(keys);
 
         self.warm_generation(&uri).await;
         stage("warm");
