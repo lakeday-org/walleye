@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/walleye-v8", "crates/walleye-typesafe", "crates/walleye-workload", "crates/walleye-node", "crates/walleye-ring", "crates/walleye-bitr", "crates/walleye-bitr-server", "crates/walleye-cache", "crates/walleye-lance"]
-exclude = ["vendor/lance", "vendor/datafusion-execution"]
+exclude = ["vendor/lance", "vendor/lance-index", "vendor/datafusion-execution"]
 
 [workspace.package]
 version = "0.1.0"
@@ -54,6 +54,7 @@ unimplemented = "warn"
 
 [patch.crates-io]
 datafusion-execution = { path = "vendor/datafusion-execution" }
+lance-index = { path = "vendor/lance-index" }
 foyer = { git = "https://github.com/lakeday-org/foyer", rev = "799c9768a0a5d0b92488bb1d5c0147ff8892d865" }
 
 [profile.dev]
