@@ -206,6 +206,16 @@ impl Compactor {
         self.flusher.delete_generations(sstables).await
     }
 
+    /// Delete generation directories the manifest no longer names and nothing
+    /// has written to for `min_age`. See
+    /// [`MemTableFlusher::delete_orphan_generations`].
+    pub async fn delete_orphan_generations(
+        &self,
+        min_age: std::time::Duration,
+    ) -> Result<OrphanSweep> {
+        self.flusher.delete_orphan_generations(min_age).await
+    }
+
     pub async fn sstable_count(&self) -> Result<usize> {
         Ok(self
             .flusher
@@ -215,6 +225,13 @@ impl Compactor {
             .map(|m| m.sstables.len())
             .unwrap_or(0))
     }
+}
+
+/// What [`Compactor::delete_orphan_generations`] removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OrphanSweep {
+    pub generations: usize,
+    pub bytes: u64,
 }
 
 pub struct MemTableFlusher {
@@ -1814,6 +1831,74 @@ impl MemTableFlusher {
             }
         }
         Ok(())
+    }
+
+    /// Delete generation directories that no manifest names: a merge or a
+    /// flush cancelled before it committed, or a merged generation whose
+    /// deferred delete was lost to a restart. A flush or merge writes its
+    /// directory before committing it, so a directory counts as abandoned
+    /// only once its newest object is `min_age` old, which must be longer
+    /// than any flush or merge spends between its last write and its commit.
+    pub(crate) async fn delete_orphan_generations(
+        &self,
+        min_age: std::time::Duration,
+    ) -> Result<OrphanSweep> {
+        use futures::{StreamExt, TryStreamExt};
+        let Some(manifest) = self.manifest_store.read_latest().await? else {
+            return Ok(OrphanSweep::default());
+        };
+        let live: std::collections::HashSet<&str> =
+            manifest.sstables.iter().map(|s| s.path.as_str()).collect();
+        let shard = crate::dataset::mem_wal::util::shard_base_path(&self.base_path, &self.shard_id);
+        let listing = self
+            .object_store
+            .inner
+            .list_with_delimiter(Some(&shard))
+            .await
+            .map_err(|e| Error::io(format!("list {shard}: {e}")))?;
+        let cutoff = chrono::Utc::now()
+            - chrono::Duration::from_std(min_age).unwrap_or(chrono::Duration::MAX);
+        let mut swept = OrphanSweep::default();
+        for dir in listing.common_prefixes {
+            let Some(name) = dir.filename() else { continue };
+            if !name.contains("_gen_") || live.contains(name) {
+                continue;
+            }
+            let objects: Vec<_> = self
+                .object_store
+                .inner
+                .list(Some(&dir))
+                .try_collect()
+                .await
+                .map_err(|e| Error::io(format!("list {dir}: {e}")))?;
+            if objects.iter().any(|o| o.last_modified > cutoff) {
+                continue;
+            }
+            let bytes: u64 = objects.iter().map(|o| o.size).sum();
+            let paths = objects
+                .into_iter()
+                .map(|o| Ok(o.location))
+                .collect::<Vec<_>>();
+            let mut deleted = self
+                .object_store
+                .inner
+                .delete_stream(futures::stream::iter(paths).boxed());
+            let mut failed = false;
+            while let Some(result) = deleted.next().await {
+                match result {
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(e) => {
+                        warn!("could not delete orphaned generation {dir}: {e}");
+                        failed = true;
+                    }
+                }
+            }
+            if !failed {
+                swept.generations += 1;
+                swept.bytes += bytes;
+            }
+        }
+        Ok(swept)
     }
 
     async fn update_manifest(

@@ -104,8 +104,9 @@ pub trait WalBackend: Debug + Send + Sync {
     }
 
     /// Notification after Lance durably publishes a manifest covering this WAL
-    /// prefix. Backends can release local replay buffers through this position.
-    /// This is not a request to delete the durable log or alter append cursors.
+    /// prefix. Backends can release what they hold through this position:
+    /// replay never reads it again, because the generations it reached are
+    /// the durable copy. It must not alter append cursors.
     async fn checkpointed(&self, _shard_id: Uuid, _covered_position: u64) {}
 
     /// Return the first entry position retained by this shard's log.
@@ -1152,6 +1153,12 @@ const MAX_CURSOR_PROBE: u64 = 4096;
 pub(super) struct ObjectStoreWalBackend {
     object_store: Arc<ObjectStore>,
     base_path: Path,
+    /// Whether [`WalBackend::checkpointed`] deletes the covered entries.
+    release_covered: bool,
+    /// Per shard, the lowest position that may still exist: everything below
+    /// it was covered by a flush and deleted. Unknown until the first
+    /// checkpoint lists the log.
+    released: Arc<Mutex<std::collections::HashMap<Uuid, u64>>>,
 }
 
 impl ObjectStoreWalBackend {
@@ -1160,7 +1167,15 @@ impl ObjectStoreWalBackend {
         Self {
             object_store,
             base_path,
+            release_covered: false,
+            released: Arc::default(),
         }
+    }
+
+    /// Delete entries once a published manifest covers them.
+    pub(super) fn releasing_covered(mut self, release: bool) -> Self {
+        self.release_covered = release;
+        self
     }
 
     /// Resolve a shard's object-store WAL directory.
@@ -1230,6 +1245,57 @@ impl WalBackend for ObjectStoreWalBackend {
     /// a data entry. The appender handles position conflicts and retries.
     async fn fence(&self, write: WalWrite) -> Result<WalWriteResult> {
         self.append(write).await
+    }
+
+    /// Delete the entries a published manifest covers, in the background.
+    ///
+    /// The covered entry itself is kept. A log with no entries left would make
+    /// [`Self::next_position`]'s listing start over at the first position,
+    /// below the manifest's replay cursor, and replay would skip what was
+    /// written there.
+    async fn checkpointed(&self, shard_id: Uuid, covered_position: u64) {
+        if !self.release_covered {
+            return;
+        }
+        let object_store = self.object_store.clone();
+        let wal_dir = self.wal_dir(&shard_id);
+        let released = self.released.clone();
+        tokio::spawn(async move {
+            let mut released = released.lock().await;
+            let from = match released.get(&shard_id) {
+                Some(from) => *from,
+                None => match scan_first_position(&object_store, &wal_dir, shard_id).await {
+                    Ok(from) => from,
+                    Err(error) => {
+                        log::warn!("WAL of shard {shard_id} not released: {error}");
+                        return;
+                    }
+                },
+            };
+            if from >= covered_position {
+                released.insert(shard_id, from);
+                return;
+            }
+            let paths = (from..covered_position)
+                .map(|position| Ok(wal_dir.clone().join(wal_entry_filename(position))))
+                .collect::<Vec<_>>();
+            let mut deleted = object_store
+                .inner
+                .delete_stream(futures::stream::iter(paths).boxed());
+            let mut failed = false;
+            while let Some(result) = deleted.next().await {
+                match result {
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(error) => {
+                        log::warn!("WAL of shard {shard_id} not fully released: {error}");
+                        failed = true;
+                    }
+                }
+            }
+            if !failed {
+                released.insert(shard_id, covered_position);
+            }
+        });
     }
 
     /// Find the first retained object-store WAL entry.

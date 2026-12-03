@@ -605,7 +605,10 @@ impl Table {
             .with_max_memtable_size(limits.bytes)
             .with_max_memtable_rows(limits.rows)
             .with_max_unflushed_memtable_bytes(limits.unflushed_bytes)
-            .with_max_memtable_age(Some(config.memtable_max_age));
+            .with_max_memtable_age(Some(config.memtable_max_age))
+            // A flushed generation is the durable copy of the entries it
+            // covers, and nothing here reads the log from its start.
+            .with_release_covered_wal(true);
         if let LanceDurability::Bitr(backend) = &durability {
             if backend.stream() != config.stream
                 || backend.shard_id() != config.shard_id

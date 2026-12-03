@@ -2701,6 +2701,11 @@ enum Merge {
     Tier(usize),
 }
 
+/// How long a generation directory no manifest names must go unwritten
+/// before it counts as abandoned. Far longer than a flush or merge spends
+/// between its last write and its commit.
+const ORPHAN_GENERATION_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
 async fn compact_stream(
     stream: &Arc<Stream>,
     merge: Merge,
@@ -2786,6 +2791,23 @@ async fn compact_stream(
                 "walleye.storage compaction stream={} stage=delete outcome=error error={}",
                 name, error
             );
+        }
+        // A merge or flush cancelled by a restart, and a deferred delete like
+        // the one above that a restart cut short, leave directories nothing
+        // names. They are swept once nothing has written to them for an hour.
+        match compactor
+            .delete_orphan_generations(ORPHAN_GENERATION_AGE)
+            .await
+        {
+            Ok(swept) if swept.generations > 0 => eprintln!(
+                "walleye.storage compaction stream={} stage=sweep generations={} bytes={}",
+                name, swept.generations, swept.bytes
+            ),
+            Ok(_) => {}
+            Err(error) => eprintln!(
+                "walleye.storage compaction stream={} stage=sweep outcome=error error={}",
+                name, error
+            ),
         }
     });
     Ok(Some(result))

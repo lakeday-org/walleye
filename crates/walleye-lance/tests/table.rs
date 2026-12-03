@@ -668,3 +668,146 @@ async fn reads_across_generations_keep_only_the_newest_row_per_key() {
         assert_eq!(len % 32, 8, "{} carries the hash canary", path.display());
     }
 }
+
+fn wal_entries(root: &Path) -> Vec<std::path::PathBuf> {
+    walk(root)
+        .into_iter()
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "arrow")
+                && p.parent()
+                    .and_then(|d| d.file_name())
+                    .is_some_and(|d| d == "wal")
+        })
+        .collect()
+}
+
+fn ids(batches: &[RecordBatch]) -> Vec<i64> {
+    let mut out: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let ids = b
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            (0..b.num_rows()).map(|i| ids.value(i)).collect::<Vec<_>>()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkpoint_releases_the_wal_entries_it_covers_but_not_the_cursor() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("tiers");
+    let (mut table, schema) = keyed_table(d.path()).await;
+    for start in [0, 10, 20] {
+        flush_rows(&mut table, &schema, start..start + 10, "v").await;
+    }
+    // The release runs in the background; give it a moment.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while wal_entries(&root).len() > 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        wal_entries(&root).len(),
+        1,
+        "only the entry the manifest's replay cursor names is kept"
+    );
+
+    // Writes after the release land past the cursor and replay on reopen.
+    table
+        .append(vec![
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![30, 31])),
+                    Arc::new(StringArray::from(vec!["w", "w"])),
+                ],
+            )
+            .unwrap(),
+        ])
+        .await
+        .unwrap();
+    drop(table);
+    let (mut reopened, _) = keyed_table(d.path()).await;
+    assert_eq!(
+        ids(&reopened.scan(None, 1000).await.unwrap()),
+        (0..32).collect::<Vec<_>>(),
+        "every row once, the unflushed two replayed from the log"
+    );
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_orphan_sweep_deletes_only_generations_nothing_names() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("tiers");
+    let (mut table, schema) = keyed_table(d.path()).await;
+    flush_rows(&mut table, &schema, 0..10, "a").await;
+    flush_rows(&mut table, &schema, 5..15, "b").await;
+    flush_rows(&mut table, &schema, 20..25, "c").await;
+    let compactor = table.compactor().unwrap();
+    let merged = compactor.compact(2).await.unwrap().expect("three merge");
+    assert_eq!(merged.merged.len(), 3);
+    let live = table.lsm_stats().await.unwrap().sstables;
+    assert_eq!(live.len(), 1);
+
+    // A cancelled merge's directory beside the merged-away ones.
+    let shard = walk(&root)
+        .into_iter()
+        .find_map(|p| {
+            let s = p.to_string_lossy().to_string();
+            let i = s.find("/_mem_wal/")?;
+            let rest = &s[i + "/_mem_wal/".len()..];
+            Some(std::path::PathBuf::from(format!(
+                "{}/_mem_wal/{}",
+                &s[..i],
+                rest.split('/').next()?
+            )))
+        })
+        .unwrap();
+    std::fs::create_dir_all(shard.join("deadbeef_gen_99/data")).unwrap();
+    std::fs::write(shard.join("deadbeef_gen_99/data/part.lance"), b"partial").unwrap();
+    // Directories holding files: a local store leaves empty ones behind.
+    let generation_dirs = || {
+        let mut names: Vec<String> = std::fs::read_dir(&shard)
+            .unwrap()
+            .flatten()
+            .filter(|e| !walk(&e.path()).is_empty())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains("_gen_"))
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(generation_dirs().len(), 5);
+
+    let fresh = compactor
+        .delete_orphan_generations(std::time::Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert_eq!(fresh.generations, 0, "nothing an hour old yet");
+    assert_eq!(generation_dirs().len(), 5);
+
+    let swept = compactor
+        .delete_orphan_generations(std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        swept.generations, 4,
+        "three merged away and the cancelled one"
+    );
+    assert!(swept.bytes > 0);
+    assert_eq!(
+        generation_dirs(),
+        vec![live[0].path.clone()],
+        "only the live generation keeps files"
+    );
+    assert_eq!(
+        ids(&table.scan(None, 1000).await.unwrap()),
+        (0..15).chain(20..25).collect::<Vec<_>>()
+    );
+}

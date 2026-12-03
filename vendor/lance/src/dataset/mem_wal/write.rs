@@ -257,6 +257,12 @@ pub struct ShardWriterConfig {
     /// entries to the object store using its standard Arrow IPC layout.
     pub wal_backend: Option<Arc<dyn WalBackend>>,
 
+    /// With the default object-store backend, delete WAL entries once a
+    /// published manifest covers them. Replay never reads them again, but a
+    /// tailer reading the log from its start would find them gone.
+    /// Default: `false`, the upstream behavior of keeping every entry.
+    pub release_covered_wal: bool,
+
     /// Store params the base dataset was opened with, reused for the flusher's
     /// opens + writes (base + generations). Injected by `mem_wal_writer`; set
     /// these to the params of the dataset at `base_uri`, not to params bound to
@@ -281,6 +287,7 @@ impl Default for ShardWriterConfig {
             shard_id: Uuid::new_v4(),
             shard_spec_id: 0,
             wal_backend: None,
+            release_covered_wal: false,
             extra_index_configs: Vec::new(),
             durable_write: true,
             max_wal_buffer_size: 10 * 1024 * 1024, // 10MB
@@ -414,6 +421,12 @@ impl ShardWriterConfig {
     /// full WAL-only-mode contract. Defaults to `true`.
     pub fn with_enable_memtable(mut self, enable: bool) -> Self {
         self.enable_memtable = enable;
+        self
+    }
+
+    /// Delete object-store WAL entries once a published manifest covers them.
+    pub fn with_release_covered_wal(mut self, release: bool) -> Self {
+        self.release_covered_wal = release;
         self
     }
 
@@ -1811,10 +1824,10 @@ impl ShardWriter {
             .saturating_add(1);
         let wal_backend: Arc<dyn WalBackend> = config.wal_backend.clone().map_or_else(
             || {
-                Arc::new(super::wal::ObjectStoreWalBackend::new(
-                    object_store.clone(),
-                    base_path.clone(),
-                )) as Arc<dyn WalBackend>
+                Arc::new(
+                    super::wal::ObjectStoreWalBackend::new(object_store.clone(), base_path.clone())
+                        .releasing_covered(config.release_covered_wal),
+                ) as Arc<dyn WalBackend>
             },
             |backend| backend,
         );
