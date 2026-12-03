@@ -543,6 +543,7 @@ impl Stream {
         &self,
         reason: walleye_lance::FenceReason,
         epoch: Option<u64>,
+        cause: &str,
     ) -> bool {
         {
             let slot = self.table.read().await;
@@ -591,9 +592,11 @@ impl Stream {
         // pay for itself twice and, once that reservation fails, strand the
         // lease for good: the idle sweeper skips a stream with no table.
         *self.lease.lock().await = None;
+        // The cause says which store call gave out, and whether a retry found
+        // its own write already there (a lost acknowledgement) or ran out.
         eprintln!(
-            "walleye.storage writer_fenced stream={} reason={reason} outcome=discarded",
-            self.definition.name
+            "walleye.storage writer_fenced stream={} reason={reason} outcome=discarded cause={:?}",
+            self.definition.name, cause
         );
         true
     }
@@ -841,7 +844,9 @@ impl SnapshotSource for Stream {
             match error.fence_reason() {
                 Some(reason)
                     if attempt + 1 < Engine::RECLAIM_ATTEMPTS
-                        && self.discard_fenced_writer(reason, None).await =>
+                        && self
+                            .discard_fenced_writer(reason, None, &error.to_string())
+                            .await =>
                 {
                     self.wait_before_reclaiming().await;
                     continue;
@@ -2027,7 +2032,10 @@ impl Engine {
                     owner: None,
                 }));
             }
-            if !stream.discard_fenced_writer(reason, fenced_epoch).await {
+            if !stream
+                .discard_fenced_writer(reason, fenced_epoch, &error.to_string())
+                .await
+            {
                 return Err(error);
             }
             stream.wait_before_reclaiming().await;
@@ -3214,7 +3222,8 @@ mod tests {
             stream
                 .discard_fenced_writer(
                     walleye_lance::FenceReason::PeerClaimedEpoch,
-                    Some(epoch - 1)
+                    Some(epoch - 1),
+                    "stale append"
                 )
                 .await,
             "a fence seen on an older writer retries with the current one"

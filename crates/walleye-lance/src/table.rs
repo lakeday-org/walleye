@@ -25,6 +25,11 @@ use lance::{
 use lance_index::scalar::FullTextSearchQuery;
 use lance_linalg::distance::DistanceType;
 
+/// WAL persistence retries before a writer gives up and poisons itself.
+const WAL_PERSIST_RETRIES: usize = 8;
+/// Backoff before the first WAL retry; it doubles, to at most five seconds.
+const WAL_PERSIST_RETRY_BASE: Duration = Duration::from_millis(100);
+
 /// A vector index maintained by the table: an in-memory HNSW graph over the
 /// memtable, flushed as IVF_HNSW_SQ on every generation and rebuilt by
 /// compaction. No base-table training is involved, so it works from the first
@@ -608,7 +613,15 @@ impl Table {
             .with_max_memtable_age(Some(config.memtable_max_age))
             // A flushed generation is the durable copy of the entries it
             // covers, and nothing here reads the log from its start.
-            .with_release_covered_wal(true);
+            .with_release_covered_wal(true)
+            // A writer that exhausts its retries poisons itself: the table is
+            // reopened and any merge in flight is thrown away at its commit.
+            // Lance's default gives up after 350 ms, shorter than an object
+            // store's ordinary hiccups; this keeps trying for about sixteen
+            // seconds, so a slow PUT delays an append rather than costing a
+            // reopen.
+            .with_max_wal_persist_retries(WAL_PERSIST_RETRIES)
+            .with_wal_persist_retry_base_delay(WAL_PERSIST_RETRY_BASE);
         if let LanceDurability::Bitr(backend) = &durability {
             if backend.stream() != config.stream
                 || backend.shard_id() != config.shard_id

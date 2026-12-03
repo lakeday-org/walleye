@@ -1563,10 +1563,39 @@ impl WalAppender {
                 }
                 Ok(WalWriteResult::AlreadyExists) => {
                     self.check_fenced().await?; // surfaces a peer takeover as a typed fence
-                    // A slot we already failed to PUT is now occupied — ambiguous
-                    // (our lost-ack, or a peer). We can't advance-and-rewrite (would
-                    // duplicate) nor blindly accept it, so poison and let replay
-                    // reconcile on reopen.
+                    // A slot we already failed to PUT is now occupied: either our
+                    // own write landed and only its acknowledgement was lost, or a
+                    // peer took the slot. An entry carries its writer's epoch, so
+                    // one byte-identical to ours is ours: accept it as committed.
+                    // Anything else can't be advanced past (that would duplicate)
+                    // nor accepted, so poison and let replay reconcile on reopen.
+                    if io_attempts > 0
+                        && self
+                            .backend
+                            .read(self.shard_id, pos)
+                            .await
+                            .ok()
+                            .flatten()
+                            .as_ref()
+                            == Some(&wal_data)
+                    {
+                        let next = pos.checked_add(1).ok_or_else(|| {
+                            Error::io(format!("WAL position overflow for shard {}", self.shard_id))
+                        })?;
+                        *next_pos = Some(next);
+                        self.next_entry_position_hint.store(next, Ordering::SeqCst);
+                        return Ok(WalAppendResult {
+                            shard_id: self.shard_id,
+                            entry_position: pos,
+                            num_batches,
+                            num_rows,
+                            wal_bytes,
+                            commit: WalCommit {
+                                entry_position: pos,
+                                knowledge: Bytes::new(),
+                            },
+                        });
+                    }
                     if io_attempts > 0 {
                         return Err(Error::writer_poisoned(format!(
                             "WAL position {} for shard {} was taken after a failed PUT; \
@@ -2711,10 +2740,11 @@ mod tests {
         assert_eq!(controls.attempts(), 3); // io_attempts 0,1,2 then poison
     }
 
-    // A lost acknowledgement (PUT errored but landed) poisons the writer without
-    // ever writing a duplicate entry at the next position.
+    // A lost acknowledgement (PUT errored but landed) is recognized on the
+    // retry: the slot holds our own bytes, so the append commits there, once,
+    // and the next append takes the following slot.
     #[tokio::test]
-    async fn test_append_lost_ack_poisons_without_duplicate() {
+    async fn test_append_lost_ack_commits_without_duplicate() {
         let (store, base, controls) = failing_memory_store().await;
         let shard_id = Uuid::new_v4();
         controls.set_lost_ack(true);
@@ -2724,24 +2754,26 @@ mod tests {
             .unwrap();
 
         let schema = create_test_schema();
-        let err = appender
+        let first = appender
             .append(vec![create_test_batch(&schema, 1)])
             .await
-            .unwrap_err();
-        assert_eq!(err.fence_reason(), Some(FenceReason::PersistenceFailure));
+            .unwrap();
+        assert_eq!(first.entry_position, FIRST_WAL_ENTRY_POSITION);
+        controls.set_lost_ack(false);
+        let second = appender
+            .append(vec![create_test_batch(&schema, 2)])
+            .await
+            .unwrap();
+        assert_eq!(second.entry_position, FIRST_WAL_ENTRY_POSITION + 1);
 
-        // The entry landed exactly once; the next slot stays empty.
+        // Each entry landed exactly once, in order.
         let tailer = WalTailer::new(store, base, shard_id);
+        for position in [FIRST_WAL_ENTRY_POSITION, FIRST_WAL_ENTRY_POSITION + 1] {
+            assert!(tailer.read_entry(position).await.unwrap().is_some());
+        }
         assert!(
             tailer
-                .read_entry(FIRST_WAL_ENTRY_POSITION)
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            tailer
-                .read_entry(FIRST_WAL_ENTRY_POSITION + 1)
+                .read_entry(FIRST_WAL_ENTRY_POSITION + 2)
                 .await
                 .unwrap()
                 .is_none()
