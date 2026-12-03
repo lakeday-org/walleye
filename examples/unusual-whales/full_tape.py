@@ -14,7 +14,8 @@ One market day at a time, oldest first:
   2. it is copied unchanged to the archive bucket, so the history never again
      depends on one store or on the provider still offering it;
   3. the CSV is streamed through Arrow and written to `uw_option_trades`,
-     keyed on the trade's id, with several inserts in flight at once;
+     keyed on the trade's id, with several inserts in flight at once and
+     several days loading side by side;
   4. the local file is deleted and the day is recorded as finished.
 
 A day already in the archive is read from there instead of the provider. A
@@ -28,6 +29,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -208,7 +210,8 @@ def main() -> int:
     p.add_argument("--end", type=date.fromisoformat, default=datetime.now(timezone.utc).date(),
                    help="exclusive; the default leaves out today, whose tape is published after the close")
     p.add_argument("--archive", default="s3://uw-raw/full-tape")
-    p.add_argument("--inflight", type=int, default=8, help="inserts in flight at once")
+    p.add_argument("--inflight", type=int, default=8, help="inserts in flight per day")
+    p.add_argument("--days", type=int, default=4, help="days loaded at once")
     p.add_argument("--keep-local", action="store_true")
     p.add_argument("--archive-only", action="store_true", help="copy the raw files to the archive and load nothing")
     p.add_argument("--parallel", type=int, default=4, help="days copied at once with --archive-only")
@@ -226,20 +229,25 @@ def main() -> int:
     sink = TableSink.connect(TABLE, SCHEMA, key="id")
     log(f"full tape: {len(days)} days to load into {TABLE} ({len(done)} already done)")
 
-    # Download the next day while the current one loads.
-    with ThreadPoolExecutor(1) as prefetch:
-        nxt = prefetch.submit(fetch, days[0], a.archive) if days else None
-        for i, day in enumerate(days):
-            path = nxt.result()
-            nxt = prefetch.submit(fetch, days[i + 1], a.archive) if i + 1 < len(days) else None
-            if path is None:
-                log(f"{day}: no tape (holiday)")
-            else:
-                load(day, path, sink, a.inflight)
-                if not a.keep_local:
-                    path.unlink()
-            with state.open("a") as s:
-                s.write(day.isoformat() + "\n")
+    # Several days at once: one day's parse runs on a single core, and the
+    # node takes far more than one core's worth. Each worker downloads its own
+    # day, so downloads overlap loads without a separate prefetch.
+    lock = threading.Lock()
+
+    def one(day: date) -> None:
+        path = fetch(day, a.archive)
+        if path is None:
+            log(f"{day}: no tape (holiday)")
+        else:
+            load(day, path, sink, a.inflight)
+            if not a.keep_local:
+                path.unlink()
+        with lock, state.open("a") as s:
+            s.write(day.isoformat() + "\n")
+
+    with ThreadPoolExecutor(a.days) as pool:
+        for f in as_completed([pool.submit(one, d) for d in days]):
+            f.result()
     return 0
 
 
