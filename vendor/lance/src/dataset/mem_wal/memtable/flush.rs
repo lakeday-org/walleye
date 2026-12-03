@@ -1630,6 +1630,11 @@ impl MemTableFlusher {
                     .await?;
             }
         }
+        // A merge's key index holds one allocation per row, up to
+        // MAX_COMPACTION_ROWS of them, and freeing it takes minutes. Freed
+        // here it would hold an async worker, and the merge, that long.
+        drop(tokio::task::spawn_blocking(move || drop(registry)));
+        drop(keys);
 
         self.warm_generation(&uri).await;
 
