@@ -29,6 +29,7 @@ loaded twice is stored once.
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import shutil
 import subprocess
@@ -38,6 +39,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+import zlib
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -137,7 +139,7 @@ def fetch(day: date, archive: str, fresh: bool = False) -> Path | None:
             return None
         with urllib.request.urlopen(url, timeout=900) as r, part.open("wb") as f:
             shutil.copyfileobj(r, f, 16 << 20)
-        zipfile.ZipFile(part).testzip()  # a truncated download fails here, not halfway through the load
+        zipfile.ZipFile(part).close()  # a truncated download has no central directory and fails here
         subprocess.run(["aws", "s3", "cp", str(part), f"{archive}/{day}.zip", "--only-show-errors",
                         "--endpoint-url", os.environ["AWS_ENDPOINT"]], check=True)
     part.rename(path)
@@ -178,26 +180,56 @@ def archive_only(days: list[date], archive: str, parallel: int) -> None:
         raise SystemExit(f"{len(failed)} days failed; rerun to retry them: {', '.join(map(str, failed))}")
 
 
+class Crc32(io.RawIOBase):
+    """A readable stream that keeps the CRC-32 of what has been read from it."""
+
+    def __init__(self, raw):
+        self.raw, self.crc = raw, 0
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        n = self.raw.readinto(buffer)
+        if n:
+            self.crc = zlib.crc32(memoryview(buffer)[:n], self.crc)
+        return n
+
+
 def batches(path: Path):
+    # Info-ZIP decompresses, not zipfile. Some of the provider's ZIPs are
+    # malformed: 2025-04-04 records a 4.65 GB CSV's size wrapped at 4 GiB
+    # with no zip64 field, so zipfile stops at 357 MB, and 2025-09-29 has
+    # 120 bytes before its first header, which zipfile refuses. unzip reads
+    # both whole. The CRC is checked here, against the central directory.
     with zipfile.ZipFile(path) as z:
-        member = next(n for n in z.namelist() if n.endswith(".csv"))
-        with z.open(member) as stream:
-            reader = csv.open_csv(
-                stream,
-                read_options=csv.ReadOptions(block_size=32 << 20),
-                convert_options=csv.ConvertOptions(
-                    column_types=CSV_TYPES, include_columns=SCHEMA.names, null_values=[""],
-                    strings_can_be_null=True, true_values=["t", "true"], false_values=["f", "false"],
-                ),
-            )
-            for batch in reader:
-                cols = {}
-                for f in SCHEMA:
-                    col = batch.column(f.name)
-                    if f.type == UTC:
-                        col = pc.cast(pc.replace_substring_regex(col, r"([+-]\d\d)$", r"\1:00"), UTC)
-                    cols[f.name] = col
-                yield pa.RecordBatch.from_pydict(cols, schema=SCHEMA)
+        member = next(i for i in z.infolist() if i.filename.endswith(".csv"))
+    unzip = subprocess.Popen(["unzip", "-p", str(path), member.filename],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    stream = Crc32(unzip.stdout)
+    try:
+        reader = csv.open_csv(
+            stream,
+            read_options=csv.ReadOptions(block_size=32 << 20),
+            convert_options=csv.ConvertOptions(
+                column_types=CSV_TYPES, include_columns=SCHEMA.names, null_values=[""],
+                strings_can_be_null=True, true_values=["t", "true"], false_values=["f", "false"],
+            ),
+        )
+        for batch in reader:
+            cols = {}
+            for f in SCHEMA:
+                col = batch.column(f.name)
+                if f.type == UTC:
+                    col = pc.cast(pc.replace_substring_regex(col, r"([+-]\d\d)$", r"\1:00"), UTC)
+                cols[f.name] = col
+            yield pa.RecordBatch.from_pydict(cols, schema=SCHEMA)
+    finally:
+        unzip.kill()
+        unzip.wait()
+        unzip.stdout.close()
+    if stream.crc != member.CRC:
+        raise zipfile.BadZipFile(f"CRC-32 {stream.crc:08x} of {member.filename} is not {member.CRC:08x}")
 
 
 def load(day: date, path: Path, sink: TableSink, inflight: int) -> int:
