@@ -1842,63 +1842,32 @@ impl MemTableFlusher {
     /// when no tier is full.
     ///
     /// Generations are sized in tiers that grow by `fanout`: a generation of
-    /// `r` rows sits in tier `floor(log_fanout(r))`. The candidates for tier
-    /// `t` are the newest generations, back to the first one above tier `t`,
-    /// so a run is always contiguous and always ends at the newest
-    /// generation, and a small generation (a memtable that rotated on age)
-    /// is merged along with the larger ones around it rather than splitting
-    /// them. The lowest tier with at least `fanout` generations of its own
-    /// size among its candidates is merged.
+    /// `r` rows sits in tier `floor(log_fanout(r))`. A generation whose tier
+    /// could not merge without exceeding [`MAX_COMPACTION_ROWS`] is finished
+    /// and is never merged again; reads fan out over those, a few per
+    /// billion rows. The finished generations split the rest into stretches,
+    /// and each stretch is tiered on its own, newest stretch first: the
+    /// candidates for tier `t` are the stretch's newest generations, back to
+    /// the first one above tier `t`. A run is therefore always contiguous, so
+    /// the merged generation can take its newest input's number, and a small
+    /// generation (a memtable that rotated on age) is merged along with the
+    /// larger ones around it rather than splitting them. The lowest tier
+    /// with at least `fanout` generations of its own size among its
+    /// candidates is merged.
     ///
     /// Merging only a tier, rather than everything, is what keeps compaction
     /// from rewriting the whole table each time: a row is rewritten once per
     /// tier it passes through, a handful of times over its life, instead of
-    /// once per compaction. A generation whose tier could not merge without
-    /// exceeding [`MAX_COMPACTION_ROWS`] is finished and is never merged
-    /// again; reads fan out over those, a few per billion rows.
+    /// once per compaction.
+    ///
+    /// Runs used to be taken only from the newest end of the whole table.
+    /// A run too large to merge whole gives up its older members, and the
+    /// merge it does make is usually finished, so those older members ended
+    /// up behind a finished generation where no run could reach them: a
+    /// bulk load left 895 generations of 1.5M rows that were never merged.
     async fn select_tier(&self, all: &[SsTable], fanout: usize) -> Result<Option<Vec<SsTable>>> {
         let rows = self.generations_rows(all).await?;
-        let fanout_f = (fanout.max(2)) as f64;
-        let tier = |r: u64| -> u32 { ((r.max(1) as f64).ln() / fanout_f.ln()).floor() as u32 };
-        let finished = |r: u64| r.saturating_mul(fanout as u64) > MAX_COMPACTION_ROWS;
-        let top = rows.iter().map(|&r| tier(r)).max().unwrap_or(0);
-        for t in 0..=top {
-            // Newest generations back to the first one above tier `t`.
-            let mut start = all.len();
-            while start > 0 && tier(rows[start - 1]) <= t && !finished(rows[start - 1]) {
-                start -= 1;
-            }
-            let run = &all[start..];
-            // A tier is full when `fanout` of its own generations are in the
-            // run; smaller ones ride along. Counting the smaller ones too
-            // would rewrite a large generation every time a few flushes
-            // landed after it. Far more stragglers than that, spread over
-            // tiers that never fill, are merged anyway so reads stay narrow.
-            let own = rows[start..].iter().filter(|&&r| tier(r) == t).count();
-            if own < fanout && run.len() < fanout * 4 {
-                continue;
-            }
-            let total: u64 = rows[start..].iter().sum();
-            if total > MAX_COMPACTION_ROWS {
-                // Too large to merge whole: take the newest members that fit,
-                // which keeps the run contiguous and ending at the newest.
-                let mut take = 0;
-                let mut sum = 0u64;
-                for &r in rows[start..].iter().rev() {
-                    if sum + r > MAX_COMPACTION_ROWS {
-                        break;
-                    }
-                    sum += r;
-                    take += 1;
-                }
-                if take < 2 {
-                    continue;
-                }
-                return Ok(Some(all[all.len() - take..].to_vec()));
-            }
-            return Ok(Some(run.to_vec()));
-        }
-        Ok(None)
+        Ok(select_tier_run(&rows, fanout).map(|run| all[run].to_vec()))
     }
 
     pub(crate) async fn delete_generations(&self, sstables: &[SsTable]) -> Result<()> {
@@ -2040,6 +2009,79 @@ impl MemTableFlusher {
     }
 }
 
+/// The indexes of the generations one tiered compaction should merge, given
+/// each generation's rows oldest first. See `MemTableFlusher::select_tier`.
+fn select_tier_run(rows: &[u64], fanout: usize) -> Option<std::ops::Range<usize>> {
+    let fanout = fanout.max(2);
+    let fanout_f = fanout as f64;
+    let tier = |r: u64| -> u32 { ((r.max(1) as f64).ln() / fanout_f.ln()).floor() as u32 };
+    let finished = |r: u64| r.saturating_mul(fanout as u64) > MAX_COMPACTION_ROWS;
+    let mut stretch_end = rows.len();
+    while stretch_end > 0 {
+        let mut stretch_start = stretch_end;
+        while stretch_start > 0 && !finished(rows[stretch_start - 1]) {
+            stretch_start -= 1;
+        }
+        if let Some(run) = select_in_stretch(&rows[stretch_start..stretch_end], fanout, &tier) {
+            return Some(stretch_start + run.start..stretch_start + run.end);
+        }
+        // Skip this stretch and the finished generations below it.
+        stretch_end = stretch_start;
+        while stretch_end > 0 && finished(rows[stretch_end - 1]) {
+            stretch_end -= 1;
+        }
+    }
+    None
+}
+
+/// The run to merge within one stretch of unfinished generations, as
+/// indexes into the stretch.
+fn select_in_stretch(
+    rows: &[u64],
+    fanout: usize,
+    tier: &impl Fn(u64) -> u32,
+) -> Option<std::ops::Range<usize>> {
+    let top = rows.iter().map(|&r| tier(r)).max()?;
+    for t in 0..=top {
+        // Newest generations back to the first one above tier `t`.
+        let mut start = rows.len();
+        while start > 0 && tier(rows[start - 1]) <= t {
+            start -= 1;
+        }
+        let run = start..rows.len();
+        // A tier is full when `fanout` of its own generations are in the
+        // run; smaller ones ride along. Counting the smaller ones too would
+        // rewrite a large generation every time a few flushes landed after
+        // it. Far more stragglers than that, spread over tiers that never
+        // fill, are merged anyway so reads stay narrow.
+        let own = rows[run.clone()].iter().filter(|&&r| tier(r) == t).count();
+        if own < fanout && run.len() < fanout * 4 {
+            continue;
+        }
+        let total: u64 = rows[run.clone()].iter().sum();
+        if total > MAX_COMPACTION_ROWS {
+            // Too large to merge whole: take the newest members that fit,
+            // which keeps the run contiguous. The older members stay in this
+            // stretch, behind the merge, and are merged by a later pass.
+            let mut take = 0;
+            let mut sum = 0u64;
+            for &r in rows[run.clone()].iter().rev() {
+                if sum + r > MAX_COMPACTION_ROWS {
+                    break;
+                }
+                sum += r;
+                take += 1;
+            }
+            if take < 2 {
+                continue;
+            }
+            return Some(rows.len() - take..rows.len());
+        }
+        return Some(run);
+    }
+    None
+}
+
 /// Message driving the background memtable-flush task.
 pub enum TriggerMemTableFlush {
     /// Flush a frozen memtable to Lance storage.
@@ -2075,6 +2117,44 @@ mod tests {
     use lance_index::scalar::inverted::INVERTED_INDEX_VERSION_V2;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[test]
+    fn tier_runs_reach_generations_behind_a_finished_one() {
+        const M: u64 = 1_000_000;
+        // A bulk load's leftovers: small generations behind a finished
+        // merge, then a few new flushes too few to fill a tier.
+        let mut rows = vec![1_500_000; 100];
+        rows.push(125 * M);
+        rows.extend([1_500_000; 3]);
+        let run = select_tier_run(&rows, 8).expect("the older stretch is full");
+        // The newest members of the older stretch that fit in one merge.
+        assert_eq!(run.end, 100);
+        assert_eq!(run.len(), 85);
+        assert!(rows[run].iter().sum::<u64>() <= MAX_COMPACTION_ROWS);
+
+        // Once those are merged, the 15 left behind them still merge.
+        let mut rows = vec![1_500_000; 15];
+        rows.push(127_500_000);
+        rows.push(125 * M);
+        rows.extend([1_500_000; 3]);
+        assert_eq!(select_tier_run(&rows, 8), Some(0..15));
+    }
+
+    #[test]
+    fn tier_runs_prefer_the_newest_stretch_and_skip_short_ones() {
+        let small = 1_500_000;
+        // Newest stretch is full: it merges first.
+        let mut rows = vec![small; 10];
+        rows.push(100_000_000);
+        rows.extend([small; 8]);
+        assert_eq!(select_tier_run(&rows, 8), Some(11..19));
+        // A stretch below the tier's fanout is left alone.
+        let rows = vec![small, small, 100_000_000, small];
+        assert_eq!(select_tier_run(&rows, 8), None);
+        // Only finished generations: nothing to do.
+        assert_eq!(select_tier_run(&[100_000_000, 120_000_000], 8), None);
+        assert_eq!(select_tier_run(&[], 8), None);
+    }
 
     async fn create_local_store() -> (Arc<ObjectStore>, Path, String, TempDir) {
         let temp_dir = tempfile::tempdir().unwrap();
