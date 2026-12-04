@@ -201,6 +201,12 @@ pub struct OverlapVerification {
     pub filters: usize,
     /// Generations left without a record.
     pub unverified: usize,
+    /// Generations the ordered pass left unrecorded because their key index
+    /// and their rows disagree about how many keys they hold.
+    pub mismatched: usize,
+    /// Why the ordered pass recorded nothing without reading any key, if it
+    /// stopped early.
+    pub stopped: Option<&'static str>,
 }
 
 /// One flushed generation as the verifier sees it.
@@ -239,7 +245,7 @@ const PROBE_LOOKUPS_IN_FLIGHT: usize = 32;
 
 /// Pages each key index reads ahead of the ordered pass. The pass holds one
 /// stream per generation, so this is kept small.
-const ORDERED_READ_AHEAD: usize = 2;
+const ORDERED_READ_AHEAD: usize = 4;
 
 impl MemTableFlusher {
     fn generation_uri(&self, sstable: &SsTable) -> String {
@@ -324,17 +330,27 @@ impl MemTableFlusher {
     /// would take longer over.
     pub async fn order_overlaps(&self, pk_columns: &[String]) -> Result<OverlapVerification> {
         let mut report = OverlapVerification::default();
+        let started = std::time::Instant::now();
         let Some((generations, unknown)) = self.unrecorded_generations(pk_columns).await? else {
             return Ok(report);
         };
+        log::info!(
+            "ordered overlap pass: opened {} generations, {} without a record, in {:?}",
+            generations.len(),
+            unknown.len(),
+            started.elapsed()
+        );
         if self.open_base().await?.count_rows(None).await? > 0 {
             report.unverified = unknown.len();
+            report.stopped = Some("base table has rows");
             return Ok(report);
         }
-        let (ordered, filters) = self.ordered_overlaps(&generations, pk_columns).await?;
-        report.ordered = ordered;
-        report.filters = filters;
-        report.unverified = unknown.len() - ordered;
+        let ordered = self.ordered_overlaps(&generations, pk_columns).await?;
+        report.ordered = ordered.records;
+        report.filters = ordered.filters;
+        report.mismatched = ordered.mismatched;
+        report.stopped = ordered.stopped;
+        report.unverified = unknown.len() - ordered.records;
         Ok(report)
     }
 
@@ -473,7 +489,7 @@ impl MemTableFlusher {
         &self,
         generations: &[Generation],
         pk_columns: &[String],
-    ) -> Result<(usize, usize)> {
+    ) -> Result<OrderedOutcome> {
         let mut streams: Vec<Option<KeyStream>> = Vec::with_capacity(generations.len());
         let mut key_type = None;
         for generation in generations {
@@ -502,7 +518,10 @@ impl MemTableFlusher {
         // A generation written before key indexes existed has only its rows.
         // They are few enough to sort here, in the order the merge compares.
         if streams.iter().any(Option::is_none) && pk_columns.len() != 1 {
-            return Ok((0, 0));
+            return Ok(OrderedOutcome {
+                stopped: Some("a generation without a key index has a composite key"),
+                ..Default::default()
+            });
         }
         let key_type = match key_type {
             Some(key_type) => key_type,
@@ -564,13 +583,16 @@ impl MemTableFlusher {
             .zip(&weak)
             .map(|(g, &weak)| weak.then(|| empty_pk_bloom(g.rows as usize)).transpose())
             .collect::<Result<_>>()?;
+        log::info!(
+            "ordered overlap pass: merging {} key streams",
+            receivers.len()
+        );
         let counted =
             tokio::task::spawn_blocking(move || merge_counts(receivers, key_type, blooms))
                 .await
                 .map_err(|e| Error::io(format!("ordered overlap pass: {e}")))??;
 
-        let mut records = 0;
-        let mut filters = 0;
+        let mut outcome = OrderedOutcome::default();
         for ((generation, count), bloom) in
             generations.iter().zip(counted.counts).zip(counted.blooms)
         {
@@ -588,6 +610,7 @@ impl MemTableFlusher {
                     count.keys,
                     generation.rows
                 );
+                outcome.mismatched += 1;
                 continue;
             }
             let filter = match bloom {
@@ -599,7 +622,7 @@ impl MemTableFlusher {
                         .await
                         .map_err(|e| Error::io(format!("write {path}: {e}")))?;
                     install_pk_bloom(generation.dataset.uri(), Arc::new(bloom));
-                    filters += 1;
+                    outcome.filters += 1;
                     true
                 }
                 None => false,
@@ -615,10 +638,19 @@ impl MemTableFlusher {
                 },
             )
             .await?;
-            records += 1;
+            outcome.records += 1;
         }
-        Ok((records, filters))
+        Ok(outcome)
     }
+}
+
+/// What [`MemTableFlusher::ordered_overlaps`] did.
+#[derive(Default)]
+struct OrderedOutcome {
+    records: usize,
+    filters: usize,
+    mismatched: usize,
+    stopped: Option<&'static str>,
 }
 
 /// Batches of keys in ascending order, the key in column 0.
@@ -923,6 +955,12 @@ fn merge_counts(
     for at in (0..heap.len() / 2).rev() {
         sift_down(&mut heap, &cursors, at);
     }
+    log::info!(
+        "ordered overlap pass: every stream's first batch read, {} streams with keys",
+        heap.len()
+    );
+    let started = std::time::Instant::now();
+    let mut merged = 0u64;
 
     let mut counts = vec![Count::default(); cursors.len()];
     // The run of equal keys being counted: the generations it has met so far.
@@ -946,6 +984,13 @@ fn merge_counts(
             if let (Some(bloom), Some(keys)) = (&mut blooms[top], &cursors[top].keys) {
                 bloom.insert_hash(compute_pk_hash(keys, &[0], cursors[top].position));
             }
+        }
+        merged += 1;
+        if merged % 250_000_000 == 0 {
+            log::info!(
+                "ordered overlap pass: {merged} keys merged in {:?}",
+                started.elapsed()
+            );
         }
         if cursors[top].advance(&converter)? {
             sift_down(&mut heap, &cursors, 0);

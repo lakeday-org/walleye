@@ -1846,6 +1846,12 @@ impl BTreeIndex {
     /// reading `read_ahead` pages ahead of the consumer. A caller merging
     /// many indexes at once keeps this small, where [`Self::data_stream`]
     /// reads as far ahead as the store allows.
+    ///
+    /// Each page is read on a task of its own, started when it is queued, so
+    /// the read-ahead happens while the consumer is not polling. A merge of
+    /// many indexes holds most of its streams unpolled at any moment; with
+    /// reads that ran only when polled, an ordered pass over a thousand
+    /// generations kept about three reads in flight.
     pub async fn sorted_data_stream(&self, read_ahead: usize) -> Result<SendableRecordBatchStream> {
         let lazy_reader = LazyIndexReader::new(self.store.clone(), self.ranges_to_files.clone());
         let reader = lazy_reader.get().await?;
@@ -1853,8 +1859,13 @@ impl BTreeIndex {
         let batch_schema = schema.clone();
         let batches = IndexReaderStream::new(reader, self.batch_size)
             .await
-            .map(|fut| fut.map_err(DataFusionError::from))
+            .map(tokio::spawn)
             .buffered(read_ahead.max(1))
+            .map(|joined| {
+                joined
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    .map_err(DataFusionError::from)
+            })
             .map(move |batch| {
                 let batch = batch?;
                 Ok(RecordBatch::try_new(
