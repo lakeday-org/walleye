@@ -189,7 +189,9 @@ pub type SourceBlockLists = HashMap<(Option<Uuid>, LsmGeneration), Vec<GenMember
 
 /// A shard's generations paired with their membership, before sorting, and
 /// whether the generation is recorded as holding no key an older one holds.
-type ShardGenSets = HashMap<Uuid, Vec<(LsmGeneration, GenMembership, bool)>>;
+/// Per shard: each generation, its membership (`None` when nothing will probe
+/// it) and whether it is recorded as disjoint from every older generation.
+type ShardGenSets = HashMap<Uuid, Vec<(LsmGeneration, Option<GenMembership>, bool)>>;
 
 /// Whether the flushed generation at `path` is recorded as holding no key
 /// that an older generation holds. Such a generation supersedes no older
@@ -287,13 +289,15 @@ pub async fn compute_source_block_lists_at_with_pk_columns(
     // Membership per non-base source, grouped by shard (generations are
     // per-shard, so supersession is within-shard only).
     let mut by_shard: ShardGenSets = HashMap::new();
-    let mut has_base = false;
+    let has_base = sources
+        .iter()
+        .any(|source| matches!(source, LsmDataSource::BaseTable { .. }));
     // Flushed PK-BTree opens are cold S3 reads; overlap them with
     // `try_join_all`. Order is irrelevant — gens are sorted per-shard below.
     let mut sstable_loads = Vec::new();
     for source in sources {
         match source {
-            LsmDataSource::BaseTable { .. } => has_base = true,
+            LsmDataSource::BaseTable { .. } => {}
             LsmDataSource::ActiveMemTable {
                 batch_store,
                 index_store,
@@ -323,10 +327,11 @@ pub async fn compute_source_block_lists_at_with_pk_columns(
                     }
                 };
                 if let Some(membership) = membership {
-                    by_shard
-                        .entry(*shard_id)
-                        .or_default()
-                        .push((*generation, membership, false));
+                    by_shard.entry(*shard_id).or_default().push((
+                        *generation,
+                        Some(membership),
+                        false,
+                    ));
                 }
             }
             LsmDataSource::SsTable {
@@ -345,12 +350,29 @@ pub async fn compute_source_block_lists_at_with_pk_columns(
                     .is_some_and(|watermark| generation.as_u64() >= watermark.active_generation);
                 if !post_capture {
                     sstable_loads.push(async move {
-                        let membership =
-                            open_pk_index(path, session, store_params, sstable_cache, pk_columns)
-                                .await?;
                         let disjoint = !pk_columns.is_empty()
                             && recorded_disjoint(path, session, store_params, sstable_cache)
                                 .await?;
+                        // Only the base table probes a disjoint generation.
+                        // Without one, nothing will, so its key index and
+                        // bloom are not opened: on the full option tape, 108
+                        // of 118 generations were disjoint and their blooms,
+                        // 18 GB, were read for every query, `LIMIT 2`
+                        // included.
+                        let membership = if disjoint && !has_base {
+                            None
+                        } else {
+                            Some(
+                                open_pk_index(
+                                    path,
+                                    session,
+                                    store_params,
+                                    sstable_cache,
+                                    pk_columns,
+                                )
+                                .await?,
+                            )
+                        };
                         Ok::<_, Error>((*shard_id, *generation, membership, disjoint))
                     });
                 }
@@ -377,6 +399,9 @@ pub async fn compute_source_block_lists_at_with_pk_columns(
             if !newer.is_empty() {
                 blocked.insert((Some(shard), generation), newer.clone());
             }
+            let Some(membership) = membership else {
+                continue;
+            };
             if membership.is_empty() {
                 continue;
             }
