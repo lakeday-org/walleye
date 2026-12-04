@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+log = "0.4"
 walleye-typesafe = { path = "../walleye-typesafe" }
 rustls.workspace = true
 tokio-tungstenite.workspace = true

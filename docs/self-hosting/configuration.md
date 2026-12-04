@@ -56,6 +56,7 @@ node refuses to start when that file exists and cannot be read.
 | `WALLEYE_MEMTABLE_MB` | `16` | Memtable size for a table without a vector or text index. |
 | `WALLEYE_QUERY_PARTITIONS` | `2` | Threads one SQL query scans and aggregates with. |
 | `WALLEYE_QUERY_TIMEOUT_S` | `60` | How long one SQL query may run before it fails with `query deadline exceeded`. |
+| `WALLEYE_LOG` | `warn` | Level for the engine libraries' own log lines on stderr (`error`, `warn`, `info`, `debug`, `trace`). `info` shows the ordered overlap pass's progress. |
 
 The first three are whole-machine numbers. See [budgets](budgets.md) for what
 the node holds back from them.

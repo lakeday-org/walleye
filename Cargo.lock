@@ -6743,6 +6743,7 @@ dependencies = [
  "hmac 0.12.1",
  "lance-core",
  "lance-io",
+ "log",
  "object_store 0.13.2",
  "object_store 0.14.1",
  "reqwest 0.12.28",

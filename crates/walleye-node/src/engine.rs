@@ -2118,12 +2118,12 @@ impl Engine {
             *stream.last_verify.lock().await = Some(Instant::now());
             stream.verifying.store(false, Ordering::Release);
             let backlog = matches!(&outcome, Ok(Some(report)) if report.unverified > 0);
-            log_overlap(&stream, outcome, started);
+            log_overlap(&stream, OverlapPass::Probe, outcome, started);
             if backlog && !stream.ordering.swap(true, Ordering::AcqRel) {
                 let started = Instant::now();
                 let outcome = verify_stream(&stream, OverlapPass::Ordered).await;
                 stream.ordering.store(false, Ordering::Release);
-                log_overlap(&stream, outcome, started);
+                log_overlap(&stream, OverlapPass::Ordered, outcome, started);
             }
         });
     }
@@ -3018,22 +3018,38 @@ enum OverlapPass {
 }
 fn log_overlap(
     stream: &Stream,
+    pass: OverlapPass,
     outcome: Result<Option<walleye_lance::OverlapVerification>, Error>,
     started: Instant,
 ) {
+    let pass = match pass {
+        OverlapPass::Probe => "probe",
+        OverlapPass::Ordered => "ordered",
+    };
     match outcome {
-        Ok(Some(report)) if report != Default::default() => eprintln!(
-            "walleye.storage overlap stream={} probed={} ordered={} filters={} unverified={} elapsed_ms={}",
+        // An ordered pass is logged even when it finds nothing to do: it is
+        // rare and long, and its silence is otherwise indistinguishable from
+        // its never having run.
+        Ok(Some(report)) if report != Default::default() || pass == "ordered" => eprintln!(
+            "walleye.storage overlap stream={} pass={pass} probed={} ordered={} filters={} \
+             mismatched={} unverified={} stopped={} elapsed_ms={}",
             stream.definition.name,
             report.probed,
             report.ordered,
             report.filters,
+            report.mismatched,
             report.unverified,
+            report.stopped.unwrap_or("-"),
+            started.elapsed().as_millis()
+        ),
+        Ok(None) if pass == "ordered" => eprintln!(
+            "walleye.storage overlap stream={} pass={pass} outcome=skipped elapsed_ms={}",
+            stream.definition.name,
             started.elapsed().as_millis()
         ),
         Ok(_) => {}
         Err(error) => eprintln!(
-            "walleye.storage overlap stream={} outcome=error error={}",
+            "walleye.storage overlap stream={} pass={pass} outcome=error error={}",
             stream.definition.name, error
         ),
     }

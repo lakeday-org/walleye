@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // blocking pool, so the platform has to start before the runtime builds
     // any threads at all.
     walleye_v8::start();
+    StderrLog::install();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -184,4 +185,43 @@ async fn shutdown() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+/// Prints what the libraries log through `log` to stderr, beside the node's
+/// own lines. Lance reports backpressure stalls and records it declines to
+/// write this way, and without a logger installed they went nowhere.
+/// `WALLEYE_LOG` sets the level: `error`, `warn` (the default), `info`,
+/// `debug` or `trace`.
+struct StderrLog;
+
+impl StderrLog {
+    fn install() {
+        let level = std::env::var("WALLEYE_LOG")
+            .ok()
+            .and_then(|v| v.parse::<log::LevelFilter>().ok())
+            .unwrap_or(log::LevelFilter::Warn);
+        static LOGGER: StderrLog = StderrLog;
+        if log::set_logger(&LOGGER).is_ok() {
+            log::set_max_level(level);
+        }
+    }
+}
+
+impl log::Log for StderrLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!(
+                "walleye.lib level={} target={} {}",
+                record.level().as_str().to_lowercase(),
+                record.target(),
+                record.args()
+            );
+        }
+    }
+
+    fn flush(&self) {}
 }
