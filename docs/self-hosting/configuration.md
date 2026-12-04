@@ -53,9 +53,31 @@ node refuses to start when that file exists and cannot be read.
 | `WALLEYE_DIR` | `./walleye-cache` | Where the NVMe cache lives. |
 | `WALLEYE_RAM_GB` | `1` | Memory for the whole process, not just the cache. |
 | `WALLEYE_NVME_GB` | `8` | Disk for the cache and the replication log together. |
+| `WALLEYE_MEMTABLE_MB` | `16` | Memtable size for a table without a vector or text index. |
+| `WALLEYE_QUERY_PARTITIONS` | `2` | Threads one SQL query scans and aggregates with. |
+| `WALLEYE_QUERY_TIMEOUT_S` | `60` | How long one SQL query may run before it fails with `query deadline exceeded`. |
+| `WALLEYE_LOG` | `warn` | Level for the engine libraries' own log lines on stderr (`error`, `warn`, `info`, `debug`, `trace`). `info` shows the ordered overlap pass's progress. |
 
-Both are whole-machine numbers. See [budgets](budgets.md) for what the node
-holds back from them.
+The first three are whole-machine numbers. See [budgets](budgets.md) for what
+the node holds back from them.
+
+`WALLEYE_MEMTABLE_MB` decides how many rows a table takes in before it writes
+them out as a generation. The default suits small, steady writes. A bulk load
+wants 128 to 512: each flush and each merge then handles far more rows, and a
+table holds up to twice this in memory while one memtable flushes behind the
+next. Tables with a vector or text index keep 16 MB memtables either way,
+because their in-memory indexes grow with the memtable.
+
+Generations are merged in tiers in the background: eight of about the same
+size become one, so a row is rewritten a few times over its life, not on every
+merge. A generation above 128 million rows is never merged again.
+`compact_lsm` on a table still merges every generation into one.
+
+SQL queries get two partitions and sixty seconds by default, which suits
+interactive queries beside a write load. An aggregate over billions of rows
+reads a column from every generation and needs more of both: a node that
+answers such queries sets `WALLEYE_QUERY_PARTITIONS` to about half its cores
+and `WALLEYE_QUERY_TIMEOUT_S` to several minutes.
 
 ## Cluster
 
@@ -82,6 +104,11 @@ describes it.
 A dead node's tables move after about ttl plus skew plus one sample, 14
 seconds by default, plus the time to replay the log. A shorter ttl moves them
 sooner and renews more often.
+
+On a bucket across the internet, such as R2 or S3 reached from outside its
+region, a write takes long enough that the defaults leave little slack. A ttl
+of `30000` and a skew of `5000` keep a slow write from costing a node its
+tables, at the price of about 40 seconds before a dead node's tables move.
 
 ## Workers
 

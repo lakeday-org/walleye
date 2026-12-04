@@ -22,6 +22,12 @@ use tokio::sync::OnceCell;
 
 use crate::LanceCacheError;
 
+/// Largest origin GET one cache fill issues. Misses inside one span share it,
+/// so a cold scan pays one round trip per span rather than per block.
+const FILL_SPAN_BYTES: u64 = 8 * 1024 * 1024;
+/// Spans one read fills at once, ahead of the consumer.
+const FILL_SPANS_IN_FLIGHT: usize = 4;
+
 #[derive(Clone, Debug)]
 struct Version {
     meta: ObjectMeta,
@@ -39,6 +45,10 @@ struct BlockKey {
     size: u64,
     geometry: u64,
     start: u64,
+    /// A file the Lance naming contract says is written once. Its blocks are
+    /// keyed by path alone, without the origin's validator, so a writer can
+    /// store them before the origin has assigned one.
+    immutable: bool,
 }
 
 #[derive(Debug)]
@@ -88,7 +98,15 @@ impl CacheKey for BlockKey {
     fn write_key(&self, builder: &mut KeyBuilder) {
         builder.write_str(&self.identity);
         builder.write_str(self.path.as_ref());
-        for value in [&self.e_tag, &self.version] {
+        // An immutable file has one content per path. Its key leaves out the
+        // validator and writes an impossible size, so it never matches a
+        // validated key and a written block matches a read one.
+        let (e_tag, size) = if self.immutable {
+            (&None, u64::MAX)
+        } else {
+            (&self.e_tag, self.size)
+        };
+        for value in [e_tag, &self.version] {
             match value {
                 Some(value) => {
                     builder.write_some();
@@ -97,7 +115,7 @@ impl CacheKey for BlockKey {
                 None => builder.write_none(),
             }
         }
-        builder.write_u64(self.size);
+        builder.write_u64(size);
         builder.write_u64(self.geometry);
         builder.write_u64(self.start);
     }
@@ -116,6 +134,10 @@ pub struct LanceCachedObjectStore {
     identity: Arc<str>,
     geometry: u64,
     immutable_lance_files: bool,
+    /// Whether a miss is stored. A reader whose data is about to be replaced,
+    /// like a merge reading the generations it rewrites, uses what is cached
+    /// but would only evict what queries need by filling it.
+    fill: bool,
     /// Versions pinned by one query, like its catalog snapshot and query plan.
     /// This state is never shared between query invocations or persisted.
     versions: Option<Versions>,
@@ -141,7 +163,14 @@ impl LanceCachedObjectStore {
             geometry: data_block_bytes as u64,
             versions: None,
             immutable_lance_files: false,
+            fill: true,
         })
+    }
+
+    /// Serve hits from the cache but leave misses out of it.
+    pub fn without_fill(mut self) -> Self {
+        self.fill = false;
+        self
     }
 
     /// Trust the host-owned Lance data/index naming contract across queries and restarts.
@@ -159,6 +188,26 @@ impl LanceCachedObjectStore {
     pub fn for_query_snapshot(mut self) -> Self {
         self.versions = Some(std::sync::Mutex::new(HashMap::new()));
         self
+    }
+
+    /// Whether `path` is a file this store trusts never to be overwritten.
+    fn immutable(&self, path: &Path) -> bool {
+        self.immutable_lance_files && immutable_lance_path(path)
+    }
+
+    /// The block key a write of `path` stores its bytes under, when it is
+    /// stored at all: only an immutable file's content is fixed by its path.
+    fn written(&self, path: &Path) -> Option<BlockKey> {
+        self.immutable(path).then(|| BlockKey {
+            identity: Arc::clone(&self.identity),
+            path: path.clone(),
+            e_tag: None,
+            version: None,
+            size: 0,
+            geometry: self.geometry,
+            start: 0,
+            immutable: true,
+        })
     }
 
     /// Resolve one version before touching cached bytes, coalescing query HEADs.
@@ -181,25 +230,41 @@ impl LanceCachedObjectStore {
                 attributes: result.attributes,
             })
         };
-        let version = if self.immutable_lance_files && immutable_lance_path(path) {
+        let version = if self.immutable(path) {
             let key = VersionKey {
                 identity: Arc::clone(&self.identity),
                 path: path.clone(),
                 version: options.version.clone(),
             };
-            (*self
+            // The cache keeps only a message for a failed load, but callers
+            // tell a missing file from a failed read by the error's kind: a
+            // generation written before its key index existed is rebuilt
+            // when the index reads as not found. Keep the origin's own error.
+            let failed = std::sync::Mutex::new(None);
+            let found = self
                 .cache
                 .get_or_insert_with_key(key, || async {
-                    load()
-                        .await
-                        .map_err(|error| lance_core::Error::io(error.to_string()))
+                    load().await.map_err(|error| {
+                        let message = lance_core::Error::io(error.to_string());
+                        *failed
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                        message
+                    })
                 })
-                .await
-                .map_err(|error| object_store::Error::Generic {
-                    store: "LanceCachedObjectStore",
-                    source: Box::new(error),
-                })?)
-            .clone()
+                .await;
+            match found {
+                Ok(version) => (*version).clone(),
+                Err(error) => {
+                    return Err(failed
+                        .into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .unwrap_or_else(|| object_store::Error::Generic {
+                            store: "LanceCachedObjectStore",
+                            source: Box::new(error),
+                        }));
+                }
+            }
         } else if let Some(versions) = &self.versions {
             let cell = {
                 let mut versions = versions
@@ -267,6 +332,90 @@ impl LanceCachedObjectStore {
             })?;
         Ok(value.0.clone())
     }
+
+    /// Read a run of consecutive blocks, filling every miss in it with one
+    /// ranged GET instead of one round trip per block. A lone miss keeps the
+    /// single-flight fill, so concurrent point reads still share one request.
+    async fn span(
+        cache: LanceCache,
+        origin: Arc<dyn ObjectStore>,
+        template: BlockKey,
+        blocks: std::ops::Range<u64>,
+        fill: bool,
+    ) -> Result<Vec<(u64, Bytes)>> {
+        let geometry = template.geometry;
+        let key = |number: u64| {
+            let mut key = template.clone();
+            key.start = number * geometry;
+            key
+        };
+        let mut parts: Vec<Option<Bytes>> =
+            futures::future::join_all(blocks.clone().map(|number| {
+                let key = key(number);
+                let cache = cache.clone();
+                async move { cache.get_with_key(&key).await.map(|block| block.0.clone()) }
+            }))
+            .await;
+        let missing: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].is_none()).collect();
+        match missing.as_slice() {
+            [] => {}
+            [only] if fill => {
+                let number = blocks.start + *only as u64;
+                parts[*only] = Some(Self::block(cache, origin, key(number)).await?);
+            }
+            [head, ..] => {
+                let tail = missing.last().expect("a non-empty run");
+                let from = (blocks.start + *head as u64) * geometry;
+                let to = template
+                    .size
+                    .min((blocks.start + *tail as u64 + 1) * geometry);
+                let fail = |message: &'static str| object_store::Error::Generic {
+                    store: "LanceCachedObjectStore",
+                    source: message.into(),
+                };
+                let response = origin
+                    .get_opts(
+                        &template.path,
+                        GetOptions {
+                            range: Some((from..to).into()),
+                            if_match: template.e_tag.clone(),
+                            version: template.version.clone(),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                if response.meta.size != template.size
+                    || response.meta.e_tag != template.e_tag
+                    || response.range != (from..to)
+                {
+                    return Err(fail("origin changed while filling Lance cache blocks"));
+                }
+                let bytes = response.bytes().await?;
+                if bytes.len() as u64 != to - from {
+                    return Err(fail("origin returned incomplete Lance cache blocks"));
+                }
+                for (index, part) in parts.iter_mut().enumerate().take(*tail + 1).skip(*head) {
+                    if part.is_some() {
+                        continue;
+                    }
+                    let key = key(blocks.start + index as u64);
+                    let begin = (key.start - from) as usize;
+                    let end = bytes.len().min(begin + geometry as usize);
+                    let block = bytes.slice(begin..end);
+                    if fill {
+                        cache
+                            .insert_with_key(&key, Arc::new(Block(block.clone())))
+                            .await;
+                    }
+                    *part = Some(block);
+                }
+            }
+        }
+        Ok(blocks
+            .zip(parts)
+            .map(|(number, part)| (number * geometry, part.expect("every block filled")))
+            .collect())
+    }
 }
 
 impl fmt::Display for LanceCachedObjectStore {
@@ -276,29 +425,167 @@ impl fmt::Display for LanceCachedObjectStore {
     }
 }
 
+/// Cuts a written byte stream into cache blocks at their offsets in the file.
+/// Whole blocks are copied out of the caller's buffers, so a cached block
+/// never keeps a whole upload part alive.
+struct Blocks {
+    geometry: usize,
+    /// Offset of the first byte of `partial`.
+    offset: u64,
+    partial: Vec<u8>,
+    done: Vec<(u64, Bytes)>,
+}
+
+impl Blocks {
+    fn new(geometry: u64) -> Self {
+        Self {
+            geometry: geometry as usize,
+            offset: 0,
+            partial: Vec::new(),
+            done: Vec::new(),
+        }
+    }
+
+    /// Append the next bytes of the file.
+    fn push(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let take = (self.geometry - self.partial.len()).min(bytes.len());
+            self.partial.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.partial.len() == self.geometry {
+                self.seal();
+            }
+        }
+    }
+
+    /// The file has ended: its last, short block is complete too.
+    fn finish(&mut self) {
+        if !self.partial.is_empty() {
+            self.seal();
+        }
+    }
+
+    fn seal(&mut self) {
+        let block = std::mem::replace(&mut self.partial, Vec::with_capacity(self.geometry));
+        let length = block.len() as u64;
+        self.done.push((self.offset, Bytes::from(block)));
+        self.offset += length;
+    }
+
+    /// The blocks completed since the last call.
+    fn take(&mut self) -> Vec<(u64, Bytes)> {
+        std::mem::take(&mut self.done)
+    }
+}
+
+/// Store written blocks of an immutable file under the keys a read uses.
+async fn insert_blocks(cache: &LanceCache, template: &BlockKey, blocks: Vec<(u64, Bytes)>) {
+    for (start, bytes) in blocks {
+        let mut key = template.clone();
+        key.start = start;
+        cache.insert_with_key(&key, Arc::new(Block(bytes))).await;
+    }
+}
+
+/// A multipart upload of an immutable file that stores each part's blocks
+/// once the origin has accepted the part, and the last block once the upload
+/// completes. A part that fails stores nothing. An upload that never
+/// completes leaves blocks no read reaches, because a read first asks the
+/// origin for the file's size and a file that was never completed has none.
+struct WriteThrough {
+    upload: Box<dyn MultipartUpload>,
+    cache: LanceCache,
+    template: BlockKey,
+    blocks: Blocks,
+}
+
+impl fmt::Debug for WriteThrough {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WriteThrough")
+    }
+}
+
+#[async_trait::async_trait]
+impl MultipartUpload for WriteThrough {
+    fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+        // Parts are numbered in call order, so offsets are fixed here even
+        // though the uploads below may finish in any order.
+        for chunk in data.iter() {
+            self.blocks.push(chunk);
+        }
+        let blocks = self.blocks.take();
+        let part = self.upload.put_part(data);
+        let cache = self.cache.clone();
+        let template = self.template.clone();
+        Box::pin(async move {
+            part.await?;
+            insert_blocks(&cache, &template, blocks).await;
+            Ok(())
+        })
+    }
+
+    async fn complete(&mut self) -> Result<PutResult> {
+        let result = self.upload.complete().await?;
+        self.blocks.finish();
+        insert_blocks(&self.cache, &self.template, self.blocks.take()).await;
+        Ok(result)
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.upload.abort().await
+    }
+}
+
 #[async_trait::async_trait]
 impl ObjectStore for LanceCachedObjectStore {
     /// Mutations retain the origin's conditional and durability semantics.
+    /// An immutable file is also stored in the cache once the origin has it.
     async fn put_opts(
         &self,
         path: &Path,
         payload: PutPayload,
         options: PutOptions,
     ) -> Result<PutResult> {
-        self.origin.put_opts(path, payload, options).await
+        let Some(template) = self.written(path) else {
+            return self.origin.put_opts(path, payload, options).await;
+        };
+        let result = self.origin.put_opts(path, payload.clone(), options).await?;
+        let mut blocks = Blocks::new(template.geometry);
+        for chunk in payload.iter() {
+            blocks.push(chunk);
+        }
+        blocks.finish();
+        insert_blocks(&self.cache, &template, blocks.take()).await;
+        Ok(result)
     }
 
-    /// Multipart completion stays entirely with the authoritative origin.
+    /// Multipart completion stays with the authoritative origin. An immutable
+    /// file's parts are also stored in the cache as each one is uploaded, so
+    /// a file never needs to be held whole to be cached.
     async fn put_multipart_opts(
         &self,
         path: &Path,
         options: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
-        self.origin.put_multipart_opts(path, options).await
+        let upload = self.origin.put_multipart_opts(path, options).await?;
+        Ok(match self.written(path) {
+            Some(template) => Box::new(WriteThrough {
+                upload,
+                cache: self.cache.clone(),
+                blocks: Blocks::new(template.geometry),
+                template,
+            }),
+            None => upload,
+        })
     }
 
     /// Stream bounded cache blocks for the validated requested object version.
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
+        if wal_entry_path(path) {
+            // Replay reads each WAL entry once, whole: one plain GET beats a
+            // validated, block-split fill that would only evict hot data.
+            return self.origin.get_opts(path, options).await;
+        }
         let version = self.version(path, &options).await?;
         let pinned_version = options
             .version
@@ -326,33 +613,52 @@ impl ObjectStore for LanceCachedObjectStore {
             let first = range.start / geometry;
             let last = range.end.div_ceil(geometry);
             let requested = range.clone();
+            let immutable = self.immutable(path);
             let template = BlockKey {
                 identity: Arc::clone(&self.identity),
                 path: path.clone(),
                 e_tag: version.meta.e_tag.clone(),
-                version: pinned_version,
+                // A written block knows only the version the caller asked
+                // for, never the one the origin assigned.
+                version: if immutable {
+                    options.version.clone()
+                } else {
+                    pinned_version
+                },
                 size: version.meta.size,
                 geometry,
                 start: 0,
+                immutable,
             };
             let cache = self.cache.clone();
             let origin = Arc::clone(&self.origin);
-            stream::iter(first..last)
-                .map(move |number| {
-                    let mut key = template.clone();
-                    key.start = number * geometry;
-                    let start = key.start;
-                    let requested = requested.clone();
-                    let cache = cache.clone();
-                    let origin = Arc::clone(&origin);
-                    async move {
-                        let bytes = Self::block(cache, origin, key).await?;
-                        let begin = requested.start.saturating_sub(start) as usize;
-                        let end = bytes.len().min((requested.end - start) as usize);
-                        Ok(bytes.slice(begin..end))
-                    }
+            let fill = self.fill;
+            let span = (FILL_SPAN_BYTES / geometry).max(1);
+            stream::iter((first..last).step_by(span as usize))
+                .map(move |from| {
+                    let blocks = from..(from + span).min(last);
+                    Self::span(
+                        cache.clone(),
+                        Arc::clone(&origin),
+                        template.clone(),
+                        blocks,
+                        fill,
+                    )
                 })
-                .buffered(4)
+                .buffered(FILL_SPANS_IN_FLIGHT)
+                .map(move |filled| match filled {
+                    Ok(blocks) => {
+                        let requested = requested.clone();
+                        stream::iter(blocks.into_iter().map(move |(start, bytes)| {
+                            let begin = requested.start.saturating_sub(start) as usize;
+                            let end = bytes.len().min((requested.end - start) as usize);
+                            Ok(bytes.slice(begin..end))
+                        }))
+                        .left_stream()
+                    }
+                    Err(error) => stream::once(async move { Err(error) }).right_stream(),
+                })
+                .flatten()
                 .boxed()
         };
         Ok(GetResult {
@@ -387,21 +693,59 @@ impl ObjectStore for LanceCachedObjectStore {
     }
 }
 
-/// Only UUID-scoped index directories and Lance's UUID-derived data filenames are immutable.
+/// A MemWAL entry: `.../_mem_wal/{shard}/wal/{position}.arrow`, written once.
+fn wal_entry_path(path: &Path) -> bool {
+    let parts: Vec<_> = path.as_ref().split('/').collect();
+    matches!(
+        parts.as_slice(),
+        [.., "_mem_wal", _, "wal", name] if name.ends_with(".arrow")
+    )
+}
+
+/// Only UUID-scoped index directories, Lance's UUID-derived data filenames
+/// and the key index and blooms of a MemWAL generation are immutable.
 fn immutable_lance_path(path: &Path) -> bool {
     let parts: Vec<_> = path.as_ref().split('/').collect();
-    parts.windows(2).enumerate().any(|(index, pair)| {
-        if pair[0] == "data" && index + 2 == parts.len() {
-            pair[1].strip_suffix(".lance").is_some_and(|name| {
-                uuid_name(name)
-                    || (name.len() == 50
-                        && name.bytes().take(24).all(|b| b == b'0' || b == b'1')
-                        && name.bytes().skip(24).all(|b| b.is_ascii_hexdigit()))
-            })
-        } else {
-            pair[0] == "_indices" && index + 2 < parts.len() && uuid_name(pair[1])
-        }
-    })
+    generation_file(&parts)
+        || parts.windows(2).enumerate().any(|(index, pair)| {
+            if pair[0] == "data" && index + 2 == parts.len() {
+                pair[1].strip_suffix(".lance").is_some_and(|name| {
+                    uuid_name(name)
+                        || (name.len() == 50
+                            && name.bytes().take(24).all(|b| b == b'0' || b == b'1')
+                            && name.bytes().skip(24).all(|b| b.is_ascii_hexdigit()))
+                })
+            } else {
+                pair[0] == "_indices" && index + 2 < parts.len() && uuid_name(pair[1])
+            }
+        })
+}
+
+/// A file a MemWAL flush or merge writes once into its generation directory,
+/// `_mem_wal/{shard}/{8 hex}_gen_{n}/`, before the generation is committed.
+/// A retried flush or merge writes a directory with a new random prefix, so
+/// a path is never written with two contents.
+fn generation_file(parts: &[&str]) -> bool {
+    let Some(at) = parts.iter().rposition(|part| *part == "_mem_wal") else {
+        return false;
+    };
+    let [_shard, generation, rest @ ..] = &parts[at + 1..] else {
+        return false;
+    };
+    let generation_dir = generation
+        .split_once("_gen_")
+        .is_some_and(|(hash, number)| {
+            hash.len() == 8
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+        });
+    generation_dir
+        && matches!(
+            rest,
+            ["pk_bloom.bin" | "bloom_filter.bin" | "pk_filter.bin" | "pk_overlap.bin"]
+                | ["_pk_index", _]
+        )
 }
 
 /// Accept the UUID spelling used by older data files and index directories.

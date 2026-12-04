@@ -25,6 +25,11 @@ use lance::{
 use lance_index::scalar::FullTextSearchQuery;
 use lance_linalg::distance::DistanceType;
 
+/// WAL persistence retries before a writer gives up and poisons itself.
+const WAL_PERSIST_RETRIES: usize = 8;
+/// Backoff before the first WAL retry; it doubles, to at most five seconds.
+const WAL_PERSIST_RETRY_BASE: Duration = Duration::from_millis(100);
+
 /// A vector index maintained by the table: an in-memory HNSW graph over the
 /// memtable, flushed as IVF_HNSW_SQ on every generation and rebuilt by
 /// compaction. No base-table training is involved, so it works from the first
@@ -102,6 +107,10 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Field metadata naming the general-purpose compression Lance applies to a
+/// column's pages.
+const COMPRESSION_KEY: &str = "lance-encoding:compression";
+
 #[derive(Clone, Debug)]
 pub struct TableConfig {
     pub name: String,
@@ -114,6 +123,9 @@ pub struct TableConfig {
     /// How long the writer's active memtable may hold rows before it rotates,
     /// regardless of size. Defaults to [`Table::MEMTABLE_AGE`].
     pub memtable_max_age: Duration,
+    /// Memtable size for a table with no in-memory index to bound it. See
+    /// [`Self::memtable_limits`]. Defaults to [`Table::MEMTABLE_BYTES`].
+    pub memtable_bytes: usize,
     pub text_indexes: Vec<TextIndexSpec>,
     /// Which write-ahead log this writer appends to, as a name every process
     /// writing this stream would spell the same way: a Bitr gateway's address,
@@ -150,17 +162,45 @@ impl TableConfig {
                 "table requires existing primary-key columns",
             ));
         }
+        // Reads hash the key to keep the newest row per key, and the hash
+        // takes only these types. A table keyed on anything else could be
+        // created and written, and then every read of it failed.
+        for key in &primary_keys {
+            use arrow_schema::DataType::*;
+            let kind = schema.field_with_name(key).map(|f| f.data_type().clone());
+            if !matches!(
+                kind,
+                Ok(Int8
+                    | Int16
+                    | Int32
+                    | Int64
+                    | UInt8
+                    | UInt16
+                    | UInt32
+                    | UInt64
+                    | Boolean
+                    | Utf8
+                    | LargeUtf8
+                    | Binary
+                    | LargeBinary)
+            ) {
+                return Err(lance::Error::invalid_input(format!(
+                    "primary key {key} is {}; a primary key must be an integer, boolean, string \
+                     or binary column",
+                    kind.map(|k| k.to_string()).unwrap_or_default()
+                )));
+            }
+        }
         let fields = schema
             .fields()
             .iter()
             .map(|f| {
-                let mut f = f.as_ref().clone();
+                let f = f.as_ref().clone();
+                let mut m = f.metadata().clone();
                 if primary_keys.contains(f.name()) {
-                    let mut m = f.metadata().clone();
                     m.insert("lance-schema:unenforced-primary-key".into(), "true".into());
-                    f = f.with_metadata(m);
                 }
-                f
+                f.with_metadata(m)
             })
             .collect::<Vec<_>>();
         let stream = format!("walleye/{name}");
@@ -177,6 +217,7 @@ impl TableConfig {
             stream,
             vector_indexes: Vec::new(),
             memtable_max_age: Table::MEMTABLE_AGE,
+            memtable_bytes: Table::MEMTABLE_BYTES,
             text_indexes: Vec::new(),
             log: None,
         })
@@ -206,6 +247,76 @@ impl TableConfig {
     pub fn with_memtable_max_age(mut self, age: Duration) -> Self {
         self.memtable_max_age = age;
         self
+    }
+    /// Size memtables for a table without vector or text indexes. A table
+    /// with either keeps [`Table::MEMTABLE_BYTES`], because its in-memory
+    /// index is what bounds it. Never below that.
+    #[must_use]
+    pub fn with_memtable_bytes(mut self, bytes: usize) -> Self {
+        self.memtable_bytes = bytes.max(Table::MEMTABLE_BYTES);
+        self
+    }
+    /// Compress every column but a vector with `scheme` in each generation,
+    /// unless the schema names a compression for it already; `None` leaves
+    /// the schema as it is. Lance alone
+    /// compresses only large blocks, so a generation otherwise stores rows at
+    /// about half their in-memory size; compressed, each flush and merge sends
+    /// a fraction of that to object storage, and far more of a table fits in
+    /// the cache. Vectors barely compress and an index reads them whole.
+    ///
+    /// The declared schema must match the one the dataset was created with,
+    /// field metadata included, or queries refuse to run: a table keeps the
+    /// compression it was created with.
+    pub fn with_column_compression(mut self, scheme: Option<&str>) -> Self {
+        let Some(scheme) = scheme else {
+            return self;
+        };
+        let fields = self
+            .schema
+            .fields()
+            .iter()
+            .map(|f| {
+                if matches!(f.data_type(), arrow_schema::DataType::FixedSizeList(..)) {
+                    return f.as_ref().clone();
+                }
+                let mut m = f.metadata().clone();
+                m.entry(COMPRESSION_KEY.into())
+                    .or_insert_with(|| scheme.into());
+                f.as_ref().clone().with_metadata(m)
+            })
+            .collect::<Vec<_>>();
+        self.schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            self.schema.metadata().clone(),
+        ));
+        self
+    }
+    /// How large this table's memtables grow, and how large one put may be.
+    ///
+    /// A vector or text index lives in memory beside the memtable and is
+    /// sized for [`Table::MEMTABLE_ROWS`] rows, so a table with one keeps the
+    /// small, row-bounded memtable that index needs. A table with neither has
+    /// nothing in memory but the rows themselves: its memtable is bounded by
+    /// bytes alone, a put is not cut into slices, and each flushed generation
+    /// is as large as the memtable. That is what lets a bulk load write a few
+    /// large generations instead of a great many small ones.
+    pub fn memtable_limits(&self) -> MemtableLimits {
+        if !self.vector_indexes.is_empty() || !self.text_indexes.is_empty() {
+            return MemtableLimits {
+                bytes: Table::MEMTABLE_BYTES,
+                rows: Table::MEMTABLE_ROWS,
+                put_rows: Table::PUT_ROWS,
+                unflushed_bytes: Table::UNFLUSHED_BYTES,
+            };
+        }
+        let bytes = self.memtable_bytes.max(Table::MEMTABLE_BYTES);
+        MemtableLimits {
+            bytes,
+            // No index preallocates by rows, so rows bound nothing here.
+            rows: usize::MAX / 4,
+            put_rows: usize::MAX / 8,
+            unflushed_bytes: bytes * 2,
+        }
     }
     pub fn with_vector_indexes(mut self, specs: Vec<VectorIndexSpec>) -> lance::Result<Self> {
         for spec in &specs {
@@ -250,6 +361,22 @@ impl TableConfig {
         Ok(self)
     }
 }
+/// Appended rows that are in the memtable but not yet known durable.
+#[must_use = "rows are not acknowledged until `durable` returns"]
+pub struct Pending {
+    watchers: Vec<lance::dataset::mem_wal::BatchDurableWatcher>,
+}
+
+impl Pending {
+    /// Wait until the WAL holds every row of the append.
+    pub async fn durable(self) -> lance::Result<()> {
+        for mut watcher in self.watchers {
+            watcher.wait_for_commit().await?;
+        }
+        Ok(())
+    }
+}
+
 /// One owned writer and its read view. The same implementation handles both durability modes.
 pub struct Table {
     config: TableConfig,
@@ -264,8 +391,10 @@ pub struct Table {
     /// Whether this writer has already said, in shared storage, that it is
     /// holding rows nobody else can read. Set on the first append after a
     /// drain and cleared by the next checkpoint, so the note costs one put a
-    /// flush rather than one an append. See [`crate::open_tail`].
-    tail_noted: bool,
+    /// flush rather than one an append. See [`crate::open_tail`]. Atomic
+    /// because appends run concurrently: two that race may both write the
+    /// note, which is idempotent, and neither acknowledges a row before it.
+    tail_noted: std::sync::atomic::AtomicBool,
 }
 
 /// Emit bounded, stage-level open diagnostics without exposing a dataset URI,
@@ -316,9 +445,25 @@ fn open_error_kind(error: &lance::Error) -> &'static str {
     }
 }
 
+/// What [`TableConfig::memtable_limits`] opens a writer with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemtableLimits {
+    /// One memtable's bytes before it freezes.
+    pub bytes: usize,
+    /// One memtable's row capacity; it freezes at half.
+    pub rows: usize,
+    /// Largest single WAL entry, in rows.
+    pub put_rows: usize,
+    /// Frozen memtables waiting to flush before a put waits for them.
+    pub unflushed_bytes: usize,
+}
+
 impl Table {
-    /// Upper bound on one memtable's bytes.
+    /// Upper bound on one memtable's bytes for a table with an in-memory
+    /// index, and the least any table uses.
     pub const MEMTABLE_BYTES: usize = 16 * 1024 * 1024;
+    /// Frozen memtables a table with an in-memory index may hold unflushed.
+    pub const UNFLUSHED_BYTES: usize = 32 * 1024 * 1024;
     /// Row capacity of a memtable's in-memory vector graph.
     pub const MEMTABLE_ROWS: usize = 100_000;
     /// Largest single put; see `open` for why it is half the row capacity.
@@ -365,7 +510,7 @@ impl Table {
                         Some(error),
                     ),
                 }
-                (loaded, Arc::new(SsTableCache::new(256)))
+                (loaded, Arc::new(SsTableCache::new(OPEN_GENERATIONS)))
             }
         };
         let mut dataset = match loaded {
@@ -458,13 +603,25 @@ impl Table {
         // rows and a put is never split across memtables, so appends are
         // chunked to PUT_ROWS rows and the writer freezes a memtable once it
         // holds half its row capacity. A memtable never exceeds MEMTABLE_ROWS.
+        let limits = config.memtable_limits();
         let mut writer_config = ShardWriterConfig::new(config.shard_id)
             .with_durable_write(true)
             .with_max_wal_flush_interval(Duration::from_millis(10))
-            .with_max_memtable_size(Self::MEMTABLE_BYTES)
-            .with_max_memtable_rows(Self::MEMTABLE_ROWS)
-            .with_max_unflushed_memtable_bytes(32 * 1024 * 1024)
-            .with_max_memtable_age(Some(config.memtable_max_age));
+            .with_max_memtable_size(limits.bytes)
+            .with_max_memtable_rows(limits.rows)
+            .with_max_unflushed_memtable_bytes(limits.unflushed_bytes)
+            .with_max_memtable_age(Some(config.memtable_max_age))
+            // A flushed generation is the durable copy of the entries it
+            // covers, and nothing here reads the log from its start.
+            .with_release_covered_wal(true)
+            // A writer that exhausts its retries poisons itself: the table is
+            // reopened and any merge in flight is thrown away at its commit.
+            // Lance's default gives up after 350 ms, shorter than an object
+            // store's ordinary hiccups; this keeps trying for about sixteen
+            // seconds, so a slow PUT delays an append rather than costing a
+            // reopen.
+            .with_max_wal_persist_retries(WAL_PERSIST_RETRIES)
+            .with_wal_persist_retry_base_delay(WAL_PERSIST_RETRY_BASE);
         if let LanceDurability::Bitr(backend) = &durability {
             if backend.stream() != config.stream
                 || backend.shard_id() != config.shard_id
@@ -477,6 +634,7 @@ impl Table {
             writer_config = writer_config.with_wal_backend(backend.clone());
         }
         writer_config.store_params = storage.object_store_params();
+        writer_config.merge_store_params = storage.merge_params();
         for spec in &config.vector_indexes {
             let field_id = dataset
                 .schema()
@@ -548,23 +706,37 @@ impl Table {
             storage,
             durability,
             sstables,
-            tail_noted: false,
+            tail_noted: std::sync::atomic::AtomicBool::new(false),
         })
     }
     /// Acknowledge only after the configured WAL authority accepts the Arrow IPC entry.
     /// Batches are put in slices of at most [`Self::PUT_ROWS`] rows, each its
     /// own WAL entry, so a large insert can roll across memtables.
-    pub async fn append(&mut self, batches: Vec<RecordBatch>) -> lance::Result<()> {
+    ///
+    /// Appends share the table: the writer orders concurrent puts itself and
+    /// commits the ones waiting together in one WAL write, so callers should
+    /// not serialize them.
+    pub async fn append(&self, batches: Vec<RecordBatch>) -> lance::Result<()> {
+        self.enqueue(batches).await?.durable().await
+    }
+    /// The in-memory half of [`Self::append`]: the rows are in the memtable,
+    /// in call order, when this returns, and [`Pending::durable`] waits for
+    /// the WAL write that carries them. A caller that must order appends
+    /// holds its own lock across only this, so the WAL still commits
+    /// concurrent appends together. Nothing is acknowledged until
+    /// [`Pending::durable`] returns.
+    pub async fn enqueue(&self, batches: Vec<RecordBatch>) -> lance::Result<Pending> {
         // Before the rows, not after: a note left for a write that then fails
         // costs a successor one refusal it did not need, and a note missing
         // for a write that succeeded costs it the rows.
         self.note_open_tail().await;
+        let put_rows = self.config.memtable_limits().put_rows;
         let mut owned = Vec::new();
         for b in batches.into_iter().flat_map(|b| {
             let rows = b.num_rows();
             (0..rows.max(1))
-                .step_by(Self::PUT_ROWS)
-                .map(move |start| b.slice(start, (rows - start).min(Self::PUT_ROWS)))
+                .step_by(put_rows)
+                .map(move |start| b.slice(start, (rows - start).min(put_rows)))
                 .collect::<Vec<_>>()
         }) {
             if !same_fields(b.schema().as_ref(), &self.config.schema)
@@ -586,10 +758,12 @@ impl Table {
                     .map_err(|e| lance::Error::invalid_input(e.to_string()))?,
             );
         }
+        let mut watchers = Vec::with_capacity(owned.len());
         for batch in owned {
-            self.writer.put(vec![batch]).await?;
+            let (_, watcher) = self.writer.put_no_wait(vec![batch]).await?;
+            watchers.extend(watcher);
         }
-        Ok(())
+        Ok(Pending { watchers })
     }
     /// Read one stable snapshot spanning base data, flushed generations, and the active log tail.
     pub async fn scan(&mut self, filter: Option<&str>, limit: usize) -> lance::Result<ScanResult> {
@@ -706,8 +880,9 @@ impl Table {
     /// Say, in shared storage, that this writer is holding acknowledged rows
     /// that are only in its own log. Cheap and idempotent after the first
     /// call, because the flag is what decides whether a put happens at all.
-    async fn note_open_tail(&mut self) {
-        if self.tail_noted {
+    async fn note_open_tail(&self) {
+        use std::sync::atomic::Ordering;
+        if self.tail_noted.load(Ordering::Acquire) {
             return;
         }
         let Ok(store) = self.dataset.object_store(None).await else {
@@ -723,7 +898,9 @@ impl Table {
         // costs a successor its safety check, and losing the write costs the
         // caller its row. Say so loudly instead.
         match crate::open_tail::write(&store, &base, self.config.shard_id, &note).await {
-            Ok(()) => self.tail_noted = true,
+            Ok(()) => self
+                .tail_noted
+                .store(true, std::sync::atomic::Ordering::Release),
             Err(error) => eprintln!(
                 "walleye.storage open_tail stream={} outcome=unwritten error={error}",
                 self.config.stream
@@ -744,7 +921,8 @@ impl Table {
             );
             return;
         }
-        self.tail_noted = false;
+        self.tail_noted
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// The MemWAL writer epoch this table claimed when it opened.
@@ -803,6 +981,60 @@ impl Table {
         }))
     }
     /// Generations currently in the manifest, with row counts and index names.
+    /// The largest value of a `UInt64` column among the newest rows: those in
+    /// memory and those in the newest flushed generation. `None` when there
+    /// are none, or the table has no such column.
+    ///
+    /// Generations are numbered in arrival order, a merge takes its newest
+    /// input's number, and a merge only takes a contiguous run. So for a
+    /// column that grows with arrival, like an arrival counter, this is the
+    /// table's largest value, found without reading the older generations.
+    pub async fn newest_max_u64(&self, column: &str) -> lance::Result<Option<u64>> {
+        if self.config.schema.field_with_name(column).is_err() {
+            return Ok(None);
+        }
+        let fold = |high: Option<u64>, batch: &RecordBatch| -> lance::Result<Option<u64>> {
+            let Some(values) = batch.column_by_name(column) else {
+                return Ok(high);
+            };
+            let values = values
+                .as_any()
+                .downcast_ref::<arrow_array::UInt64Array>()
+                .ok_or_else(|| lance::Error::io(format!("{column} is not UInt64")))?;
+            Ok(high.max(values.iter().flatten().max()))
+        };
+        let memtables = self.writer.in_memory_memtable_refs().await?;
+        let mut high = None;
+        for memtable in std::iter::once(&memtables.active).chain(memtables.frozen.iter()) {
+            for stored in memtable.batch_store.iter() {
+                high = fold(high, &stored.data)?;
+            }
+        }
+        let newest = self.writer.manifest().await?.and_then(|manifest| {
+            manifest
+                .sstables
+                .iter()
+                .max_by_key(|sstable| sstable.generation)
+                .map(|sstable| sstable.path.clone())
+        });
+        if let Some(path) = newest {
+            let uri = format!(
+                "{}/_mem_wal/{}/{}",
+                self.config.uri.trim_end_matches('/'),
+                self.writer.shard_id(),
+                path
+            );
+            let dataset = self.storage.open_dataset(&uri).await?;
+            let mut scanner = dataset.scan();
+            scanner.project(&[column])?;
+            let mut batches = scanner.try_into_stream().await?;
+            while let Some(batch) = batches.try_next().await? {
+                high = fold(high, &batch)?;
+            }
+        }
+        Ok(high)
+    }
+
     pub async fn lsm_stats(&self) -> lance::Result<LsmStats> {
         let Some(manifest) = self.writer.manifest().await? else {
             return Ok(LsmStats {
@@ -915,8 +1147,21 @@ impl crate::sql::SnapshotPlanSource for CapturedSnapshot {
         &self,
         filters: &[Expr],
         limit: Option<usize>,
+        projection: Option<&[String]>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let mut scanner = self.scanner();
+        if let Some(columns) = projection {
+            // A plan with no columns, like a count's, still needs its rows,
+            // and the keys are what the scan reads to keep the newest of each.
+            let columns = if columns.is_empty() {
+                self.primary_keys.as_slice()
+            } else {
+                columns
+            };
+            scanner = scanner
+                .project(columns)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
         if let Some((first, rest)) = filters.split_first() {
             let filter = rest
                 .iter()
@@ -974,8 +1219,14 @@ impl crate::sql::SnapshotPlanSource for CapturedSnapshot {
         let mut scanner = self.scanner();
         if let Some(filter) = filter {
             scanner = scanner.filter(filter)?;
+        } else if let Some(rows) = scanner.count_from_records().await? {
+            return Ok(rows);
         }
         scanner.count_rows().await
+    }
+
+    async fn known_rows(&self) -> lance::Result<Option<u64>> {
+        self.scanner().count_from_records().await
     }
 }
 
@@ -1132,6 +1383,13 @@ pub async fn prepare_bitr_takeover(
 /// probe finds nothing more and pays a HEAD per version for it, which under
 /// several opens at once is most of what reading the epoch costs.
 const MANIFEST_SCAN_BATCH: usize = 2;
+/// How many opened generations a table keeps. A scan opens every generation,
+/// so a table with more live generations than this reopened most of them,
+/// each a listing and a manifest read on the store, for every query: with
+/// 1,000 generations and room for 256, `LIMIT 2` took three minutes. Merges
+/// drop the generations they retire, so this only has to exceed the live
+/// count. An opened generation holds its manifest, not its data.
+const OPEN_GENERATIONS: u64 = 16_384;
 
 /// The epoch the next `Table::open` will claim for this shard: one past the
 /// manifest's current writer epoch, or 1 for a shard that has never been
@@ -1214,7 +1472,7 @@ impl Prepared {
         match storage.open_dataset(&config.uri).await {
             Ok(dataset) => Ok(Some(Self {
                 dataset,
-                sstables: Arc::new(SsTableCache::new(256)),
+                sstables: Arc::new(SsTableCache::new(OPEN_GENERATIONS)),
             })),
             Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
             Err(error) => Err(error),

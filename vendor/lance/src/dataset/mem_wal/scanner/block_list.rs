@@ -22,6 +22,7 @@ use std::sync::{Arc, LazyLock};
 use arrow_array::Array;
 use datafusion::common::ScalarValue;
 use futures::TryStreamExt;
+use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::{Error, Result};
 
 use lance_index::metrics::NoOpMetricsCollector;
@@ -34,10 +35,15 @@ use lance_index::scalar::{
 use uuid::Uuid;
 
 use super::data_source::{FreshTierWatermark, LsmDataSource, LsmGeneration};
-use super::exec::validate_pk_types;
+use super::exec::{compute_pk_hash, validate_pk_types};
 use super::sstable_cache::{DatasetCache, open_sstable};
 use crate::dataset::Dataset;
+use crate::dataset::mem_wal::PK_BLOOM_FILE;
 use crate::dataset::mem_wal::index::encode_pk_tuple;
+use crate::dataset::mem_wal::memtable::flush::{
+    PK_FILTER_FILE, PkOverlap, decode_pk_bloom, empty_pk_bloom, encode_pk_bloom, generation_key,
+    load_pk_overlap,
+};
 use crate::dataset::mem_wal::util::PK_INDEX_DIR;
 use crate::dataset::mem_wal::write::{BatchStore, IndexStore};
 use crate::session::Session;
@@ -58,9 +64,20 @@ pub enum GenMembership {
         index_store: Arc<IndexStore>,
         /// Inclusive visible row watermark; `None` when no rows are visible.
         max_visible_row: Option<u64>,
+        /// A bloom of every visible key, when the table has a primary key.
+        /// A key it rules out is not visible here, so the index lookup, which
+        /// builds the key and walks the index, is skipped for it.
+        bloom: Option<Arc<Sbbf>>,
     },
-    /// Probe the SSTable's standalone on-disk PK BTree.
-    OnDisk(Arc<dyn ScalarIndex>),
+    /// Probe the SSTable's standalone on-disk PK BTree, after its exact key
+    /// bloom when it has one.
+    OnDisk {
+        index: Arc<dyn ScalarIndex>,
+        /// The generation's [`PK_BLOOM_FILE`], when it was written with one.
+        /// A key it rules out is not in the generation, so the BTree probe,
+        /// a page read per batch, is skipped for it.
+        bloom: Option<Arc<Sbbf>>,
+    },
 }
 
 impl GenMembership {
@@ -73,8 +90,9 @@ impl GenMembership {
             Self::InMemory {
                 index_store,
                 max_visible_row,
+                ..
             } => Ok(max_visible_row.is_some_and(|max| index_store.pk_contains_key(key, max))),
-            Self::OnDisk(index) => {
+            Self::OnDisk { index, .. } => {
                 let result = index
                     .search(&SargableQuery::Equals(key.clone()), &NoOpMetricsCollector)
                     .await
@@ -96,11 +114,12 @@ impl GenMembership {
             Self::InMemory {
                 index_store,
                 max_visible_row,
+                ..
             } => Ok(keys
                 .iter()
                 .map(|key| max_visible_row.is_some_and(|max| index_store.pk_contains_key(key, max)))
                 .collect()),
-            Self::OnDisk(index) => {
+            Self::OnDisk { index, .. } => {
                 // The flushed PK sidecar is always a BTree (built via
                 // `PK_BTREE_REGISTRY`); downcast to reach the batched probe.
                 let btree = index.as_any().downcast_ref::<BTreeIndex>().ok_or_else(|| {
@@ -114,6 +133,22 @@ impl GenMembership {
         }
     }
 
+    /// Whether this generation may contain the key whose
+    /// [`compute_pk_hash`](super::exec::compute_pk_hash) is `hash`. `false`
+    /// is certain; `true` means probe. Only a generation with a bloom ever
+    /// answers `false`.
+    pub fn may_contain(&self, hash: u64) -> bool {
+        match self {
+            Self::OnDisk {
+                bloom: Some(bloom), ..
+            }
+            | Self::InMemory {
+                bloom: Some(bloom), ..
+            } => bloom.check_hash(hash),
+            _ => true,
+        }
+    }
+
     /// Whether this generation has no (visible) membership — used to skip adding
     /// an empty blocked set. An SSTable always has rows (flush rejects
     /// an empty memtable), so it is never empty.
@@ -122,8 +157,9 @@ impl GenMembership {
             Self::InMemory {
                 index_store,
                 max_visible_row,
+                ..
             } => max_visible_row.is_none() || index_store.pk_is_empty(),
-            Self::OnDisk(_) => false,
+            Self::OnDisk { .. } => false,
         }
     }
 }
@@ -151,8 +187,26 @@ pub fn on_disk_pk_key(values: &[ScalarValue]) -> Result<ScalarValue> {
 /// is the memberships of the generations newer than that source.
 pub type SourceBlockLists = HashMap<(Option<Uuid>, LsmGeneration), Vec<GenMembership>>;
 
-/// A shard's generations paired with their membership, before sorting.
-type ShardGenSets = HashMap<Uuid, Vec<(LsmGeneration, GenMembership)>>;
+/// A shard's generations paired with their membership, before sorting, and
+/// whether the generation is recorded as holding no key an older one holds.
+/// Per shard: each generation, its membership (`None` when nothing will probe
+/// it) and whether it is recorded as disjoint from every older generation.
+type ShardGenSets = HashMap<Uuid, Vec<(LsmGeneration, Option<GenMembership>, bool)>>;
+
+/// Whether the flushed generation at `path` is recorded as holding no key
+/// that an older generation holds. Such a generation supersedes no older
+/// row, so no older source needs to probe it.
+async fn recorded_disjoint(
+    path: &str,
+    session: Option<&Arc<Session>>,
+    store_params: Option<&ObjectStoreParams>,
+    sstable_cache: Option<&Arc<dyn DatasetCache>>,
+) -> Result<bool> {
+    let dataset = open_sstable(path, session, store_params, sstable_cache, None).await?;
+    Ok(load_pk_overlap(&dataset)
+        .await?
+        .is_some_and(|overlap: PkOverlap| overlap.disjoint()))
+}
 
 /// Per-source `NEWER(G)`, keyed by `(shard_id, generation)`. Generations are
 /// per-shard, so a source is superseded only by strictly-newer generations of
@@ -235,13 +289,15 @@ pub async fn compute_source_block_lists_at_with_pk_columns(
     // Membership per non-base source, grouped by shard (generations are
     // per-shard, so supersession is within-shard only).
     let mut by_shard: ShardGenSets = HashMap::new();
-    let mut has_base = false;
+    let has_base = sources
+        .iter()
+        .any(|source| matches!(source, LsmDataSource::BaseTable { .. }));
     // Flushed PK-BTree opens are cold S3 reads; overlap them with
     // `try_join_all`. Order is irrelevant — gens are sorted per-shard below.
     let mut sstable_loads = Vec::new();
     for source in sources {
         match source {
-            LsmDataSource::BaseTable { .. } => has_base = true,
+            LsmDataSource::BaseTable { .. } => {}
             LsmDataSource::ActiveMemTable {
                 batch_store,
                 index_store,
@@ -250,7 +306,7 @@ pub async fn compute_source_block_lists_at_with_pk_columns(
                 ..
             } => {
                 let membership = match watermarks.and_then(|m| m.get(shard_id)) {
-                    None => Some(in_memory_membership(batch_store, index_store)),
+                    None => Some(in_memory_membership(batch_store, index_store, pk_columns)),
                     Some(watermark) => {
                         let generation = generation.as_u64();
                         if generation > watermark.active_generation {
@@ -261,19 +317,21 @@ pub async fn compute_source_block_lists_at_with_pk_columns(
                                 batch_store,
                                 index_store,
                                 watermark.active_batch_count,
+                                pk_columns,
                             ))
                         } else {
                             // Frozen generations below the active watermark are
                             // immutable for the captured view.
-                            Some(in_memory_membership(batch_store, index_store))
+                            Some(in_memory_membership(batch_store, index_store, pk_columns))
                         }
                     }
                 };
                 if let Some(membership) = membership {
-                    by_shard
-                        .entry(*shard_id)
-                        .or_default()
-                        .push((*generation, membership));
+                    by_shard.entry(*shard_id).or_default().push((
+                        *generation,
+                        Some(membership),
+                        false,
+                    ));
                 }
             }
             LsmDataSource::SsTable {
@@ -292,20 +350,42 @@ pub async fn compute_source_block_lists_at_with_pk_columns(
                     .is_some_and(|watermark| generation.as_u64() >= watermark.active_generation);
                 if !post_capture {
                     sstable_loads.push(async move {
-                        let membership =
-                            open_pk_index(path, session, store_params, sstable_cache, pk_columns)
+                        let disjoint = !pk_columns.is_empty()
+                            && recorded_disjoint(path, session, store_params, sstable_cache)
                                 .await?;
-                        Ok::<_, Error>((*shard_id, *generation, membership))
+                        // Only the base table probes a disjoint generation.
+                        // Without one, nothing will, so its key index and
+                        // bloom are not opened: on the full option tape, 108
+                        // of 118 generations were disjoint and their blooms,
+                        // 18 GB, were read for every query, `LIMIT 2`
+                        // included.
+                        let membership = if disjoint && !has_base {
+                            None
+                        } else {
+                            Some(
+                                open_pk_index(
+                                    path,
+                                    session,
+                                    store_params,
+                                    sstable_cache,
+                                    pk_columns,
+                                )
+                                .await?,
+                            )
+                        };
+                        Ok::<_, Error>((*shard_id, *generation, membership, disjoint))
                     });
                 }
             }
         }
     }
-    for (shard_id, generation, membership) in futures::future::try_join_all(sstable_loads).await? {
+    for (shard_id, generation, membership, disjoint) in
+        futures::future::try_join_all(sstable_loads).await?
+    {
         by_shard
             .entry(shard_id)
             .or_default()
-            .push((generation, membership));
+            .push((generation, membership, disjoint));
     }
 
     let mut blocked: SourceBlockLists = HashMap::new();
@@ -313,14 +393,24 @@ pub async fn compute_source_block_lists_at_with_pk_columns(
     let mut base_blocked: Vec<GenMembership> = Vec::new();
     for (shard, mut gens) in by_shard {
         // Newest-first: a gen's blocked list is its own shard's newer gens.
-        gens.sort_by_key(|(generation, _)| std::cmp::Reverse(*generation));
+        gens.sort_by_key(|(generation, _, _)| std::cmp::Reverse(*generation));
         let mut newer: Vec<GenMembership> = Vec::new();
-        for (generation, membership) in gens {
+        for (generation, membership, disjoint) in gens {
             if !newer.is_empty() {
                 blocked.insert((Some(shard), generation), newer.clone());
             }
-            if !membership.is_empty() {
-                base_blocked.push(membership.clone());
+            let Some(membership) = membership else {
+                continue;
+            };
+            if membership.is_empty() {
+                continue;
+            }
+            // A generation holding no key an older generation holds
+            // supersedes no older generation's row. Records are made only
+            // while the base table is empty and say nothing of rows it may
+            // have gained since, so the base still probes every generation.
+            base_blocked.push(membership.clone());
+            if !disjoint {
                 newer.push(membership);
             }
         }
@@ -386,7 +476,7 @@ pub async fn fresh_tier_block_list_with_pk_columns(
                 ..
             } => {
                 let membership = match watermarks.and_then(|m| m.get(shard_id)) {
-                    None => Some(in_memory_membership(batch_store, index_store)),
+                    None => Some(in_memory_membership(batch_store, index_store, pk_columns)),
                     Some(watermark) => {
                         let g = generation.as_u64();
                         if g > watermark.active_generation {
@@ -398,10 +488,11 @@ pub async fn fresh_tier_block_list_with_pk_columns(
                                 batch_store,
                                 index_store,
                                 watermark.active_batch_count,
+                                pk_columns,
                             ))
                         } else {
                             // Lower (frozen) generations are immutable — include all.
-                            Some(in_memory_membership(batch_store, index_store))
+                            Some(in_memory_membership(batch_store, index_store, pk_columns))
                         }
                     }
                 };
@@ -454,11 +545,14 @@ pub async fn fresh_tier_block_list_with_pk_columns(
 fn in_memory_membership(
     batch_store: &Arc<BatchStore>,
     index_store: &Arc<IndexStore>,
+    pk_columns: &[String],
 ) -> GenMembership {
-    let max_visible_row = batch_store.max_visible_row(index_store.visible_count());
+    let visible = index_store.visible_count();
+    let max_visible_row = batch_store.max_visible_row(visible);
     GenMembership::InMemory {
         index_store: index_store.clone(),
         max_visible_row,
+        bloom: memtable_bloom(batch_store, visible, pk_columns),
     }
 }
 
@@ -472,6 +566,7 @@ fn bounded_in_memory_membership(
     batch_store: &Arc<BatchStore>,
     index_store: &Arc<IndexStore>,
     batch_count: u64,
+    pk_columns: &[String],
 ) -> GenMembership {
     // `batch_count` is already an exclusive count, and so is what
     // `max_visible_row` takes, so it passes straight through: no
@@ -480,7 +575,85 @@ fn bounded_in_memory_membership(
     GenMembership::InMemory {
         index_store: index_store.clone(),
         max_visible_row,
+        bloom: memtable_bloom(batch_store, batch_count as usize, pk_columns),
     }
+}
+
+/// Memtable blooms kept between queries. A memtable only grows, so a later
+/// query extends the bloom an earlier one built instead of hashing every
+/// key again. Entries hold the store weakly and the oldest are dropped past
+/// [`MEMTABLE_BLOOMS`].
+const MEMTABLE_BLOOMS: usize = 16;
+
+struct MemtableBloom {
+    store: std::sync::Weak<BatchStore>,
+    /// Batches hashed into `bloom`, a prefix of the store.
+    batches: usize,
+    /// Keys `bloom` was sized for; past it the bloom is rebuilt larger.
+    capacity: usize,
+    bloom: Arc<Sbbf>,
+}
+
+static MEMTABLE_BLOOM_CACHE: LazyLock<std::sync::Mutex<std::collections::VecDeque<MemtableBloom>>> =
+    LazyLock::new(Default::default);
+
+/// A bloom of the keys in the first `visible` batches of `batch_store`.
+/// `None` without a primary key, or when a batch's keys cannot be found.
+/// It may hold keys past the prefix when a larger prefix was hashed first;
+/// a bloom only ever admits too much, so that is safe.
+fn memtable_bloom(
+    batch_store: &Arc<BatchStore>,
+    visible: usize,
+    pk_columns: &[String],
+) -> Option<Arc<Sbbf>> {
+    if pk_columns.is_empty() || visible == 0 {
+        return None;
+    }
+    let weak = Arc::downgrade(batch_store);
+    let mut cache = MEMTABLE_BLOOM_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|entry| entry.store.strong_count() > 0);
+    let position = cache
+        .iter()
+        .position(|entry| std::sync::Weak::ptr_eq(&entry.store, &weak));
+    let batches = batch_store.visible_batches(visible);
+    let rows: usize = batches.iter().map(|b| b.num_rows).sum();
+    if let Some(at) = position {
+        let entry = &cache[at];
+        if entry.batches >= batches.len() {
+            return Some(entry.bloom.clone());
+        }
+    }
+    let (start, mut bloom, capacity) = match position.map(|at| &cache[at]) {
+        Some(entry) if rows <= entry.capacity => {
+            (entry.batches, entry.bloom.as_ref().clone(), entry.capacity)
+        }
+        _ => {
+            let capacity = (rows * 2).max(1 << 20);
+            (0, empty_pk_bloom(capacity).ok()?, capacity)
+        }
+    };
+    for stored in &batches[start..] {
+        let pk_indices = super::exec::resolve_pk_indices(&stored.data, pk_columns).ok()?;
+        for row in 0..stored.data.num_rows() {
+            bloom.insert_hash(compute_pk_hash(&stored.data, &pk_indices, row));
+        }
+    }
+    let bloom = Arc::new(bloom);
+    if let Some(at) = position {
+        cache.remove(at);
+    }
+    cache.push_back(MemtableBloom {
+        store: weak,
+        batches: batches.len(),
+        capacity,
+        bloom: bloom.clone(),
+    });
+    while cache.len() > MEMTABLE_BLOOMS {
+        cache.pop_front();
+    }
+    Some(bloom)
 }
 
 /// Open the standalone PK BTree at `{SSTable gen}/_pk_index` for one
@@ -515,7 +688,7 @@ fn path_cache_uuid(path: &str) -> Uuid {
     Uuid::from_u128(((hi.finish() as u128) << 64) | lo.finish() as u128)
 }
 
-async fn open_pk_index(
+pub(crate) async fn open_pk_index(
     path: &str,
     session: Option<&Arc<Session>>,
     store_params: Option<&ObjectStoreParams>,
@@ -534,27 +707,41 @@ async fn open_pk_index(
         Arc::new(index_cache.clone()),
     ));
 
+    let bloom = load_pk_bloom(&dataset, pk_columns).await?;
     let plugin = PK_BTREE_REGISTRY.get_plugin_by_name("BTree")?;
     // Cache the opened index in the session cache (mirrors `open_scalar_index`).
     if let Some(index) = plugin
         .get_from_cache(store.clone(), None, &index_cache)
         .await?
     {
-        return Ok(GenMembership::OnDisk(index));
+        return Ok(GenMembership::OnDisk { index, bloom });
     }
     let details = prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default())
         .map_err(|e| Error::io(e.to_string()))?;
     match plugin.load_index(store, &details, None, &index_cache).await {
         Ok(index) => {
             plugin.put_in_cache(&index_cache, index.clone()).await?;
-            Ok(GenMembership::OnDisk(index))
+            Ok(GenMembership::OnDisk { index, bloom })
         }
         Err(error)
             if error.is_not_found()
                 && !pk_columns.is_empty()
                 && !sidecar_has_files(&dataset, &index_dir).await? =>
         {
-            Ok(rebuild_pk_membership(&dataset, pk_columns).await?)
+            // A generation written before key indexes still has its bloom,
+            // or the strong filter the overlap verifier wrote for it.
+            Ok(match rebuild_pk_membership(&dataset, pk_columns).await? {
+                GenMembership::InMemory {
+                    index_store,
+                    max_visible_row,
+                    ..
+                } => GenMembership::InMemory {
+                    index_store,
+                    max_visible_row,
+                    bloom,
+                },
+                membership => membership,
+            })
         }
         Err(error) => Err(error),
     }
@@ -574,6 +761,153 @@ async fn sidecar_has_files(
         Err(object_store::Error::NotFound { .. }) => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Exact key blooms held in memory, so a query plans its block lists without
+/// rereading them. Generations are immutable, so a bloom never goes stale;
+/// the oldest are dropped once the total passes [`PK_BLOOM_CACHE_BYTES`].
+const PK_BLOOM_CACHE_BYTES: usize = 16 << 30;
+
+type BloomCell = Arc<tokio::sync::OnceCell<Option<Arc<Sbbf>>>>;
+
+#[derive(Default)]
+struct BloomCache {
+    cells: HashMap<String, BloomCell>,
+    order: std::collections::VecDeque<(String, usize)>,
+    bytes: usize,
+}
+
+static PK_BLOOMS: LazyLock<std::sync::Mutex<BloomCache>> = LazyLock::new(Default::default);
+
+/// The generation's exact key bloom. One that is missing, predates the
+/// canary header, or was hashed differently is rebuilt from the
+/// generation's key columns and written back, so every generation ends up
+/// answering from a bloom. `None` only when the table has no primary key or
+/// the rebuild fails, in which case every key is probed.
+async fn load_pk_bloom(dataset: &Dataset, pk_columns: &[String]) -> Result<Option<Arc<Sbbf>>> {
+    let key = generation_key(dataset.uri());
+    let cell = {
+        let mut cache = PK_BLOOMS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.cells.entry(key.clone()).or_default().clone()
+    };
+    let mut loaded = false;
+    let bloom = cell
+        .get_or_try_init(|| async {
+            loaded = true;
+            read_or_rebuild_pk_bloom(dataset, pk_columns).await
+        })
+        .await?
+        .clone();
+    if loaded {
+        let size = bloom.as_ref().map_or(0, |b| b.size_bytes());
+        let mut cache = PK_BLOOMS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.order.push_back((key, size));
+        cache.bytes += size;
+        while cache.bytes > PK_BLOOM_CACHE_BYTES {
+            let Some((old, size)) = cache.order.pop_front() else {
+                break;
+            };
+            cache.cells.remove(&old);
+            cache.bytes -= size;
+        }
+    }
+    Ok(bloom)
+}
+
+/// Replace the cached bloom of the generation at `uri`, as when a strong one
+/// is written for a generation whose own was weak.
+pub(crate) fn install_pk_bloom(uri: &str, bloom: Arc<Sbbf>) {
+    let key = generation_key(uri);
+    let size = bloom.size_bytes();
+    let cell: BloomCell = Arc::new(tokio::sync::OnceCell::new_with(Some(Some(bloom))));
+    let mut cache = PK_BLOOMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.cells.insert(key.clone(), cell);
+    cache.order.push_back((key, size));
+    cache.bytes += size;
+}
+
+async fn read_or_rebuild_pk_bloom(
+    dataset: &Dataset,
+    pk_columns: &[String],
+) -> Result<Option<Arc<Sbbf>>> {
+    use object_store::ObjectStoreExt;
+    // A generation whose own bloom was too weak may have been given a strong
+    // one since, which its overlap record names.
+    if let Some(overlap) = load_pk_overlap(dataset).await?
+        && overlap.filter
+    {
+        let path = dataset.base.clone().join(PK_FILTER_FILE);
+        let bytes = dataset
+            .object_store
+            .inner
+            .get(&path)
+            .await
+            .map_err(|e| Error::io(format!("read {path}: {e}")))?
+            .bytes()
+            .await
+            .map_err(|e| Error::io(format!("read {path}: {e}")))?;
+        if let Some(bloom) = decode_pk_bloom(&bytes) {
+            return Ok(Some(Arc::new(bloom)));
+        }
+    }
+    let path = dataset.base.clone().join(PK_BLOOM_FILE);
+    match dataset.object_store.inner.get(&path).await {
+        Ok(result) => {
+            let bytes = result
+                .bytes()
+                .await
+                .map_err(|e| Error::io(format!("read {path}: {e}")))?;
+            if let Some(bloom) = decode_pk_bloom(&bytes) {
+                return Ok(Some(Arc::new(bloom)));
+            }
+        }
+        Err(object_store::Error::NotFound { .. }) => {}
+        Err(e) => return Err(Error::io(format!("read {path}: {e}"))),
+    }
+    if pk_columns.is_empty() {
+        return Ok(None);
+    }
+    let bloom = match rebuild_pk_bloom(dataset, pk_columns).await {
+        Ok(bloom) => bloom,
+        Err(error) => {
+            log::warn!("rebuilding {path}: {error}; probing every key instead");
+            return Ok(None);
+        }
+    };
+    // Best effort: another reader may write the same bytes, and a failed
+    // write only means the next process rebuilds it again.
+    if let Err(error) = dataset
+        .object_store
+        .inner
+        .put(&path, bytes::Bytes::from(encode_pk_bloom(&bloom)).into())
+        .await
+    {
+        log::warn!("writing rebuilt {path}: {error}");
+    }
+    Ok(Some(Arc::new(bloom)))
+}
+
+/// Hash every key the generation holds, deleted rows included: a bloom may
+/// admit keys that are absent, never rule out one that is present.
+async fn rebuild_pk_bloom(dataset: &Dataset, pk_columns: &[String]) -> Result<Sbbf> {
+    let rows = dataset.count_rows(None).await?;
+    let mut bloom = empty_pk_bloom(rows)?;
+    let mut scanner = dataset.scan();
+    scanner.project(pk_columns)?;
+    let pk_indices: Vec<usize> = (0..pk_columns.len()).collect();
+    let mut stream = scanner.try_into_stream().await?;
+    while let Some(batch) = stream.try_next().await? {
+        for row in 0..batch.num_rows() {
+            bloom.insert_hash(compute_pk_hash(&batch, &pk_indices, row));
+        }
+    }
+    Ok(bloom)
 }
 
 /// Reconstruct the PK membership needed by cross-generation deduplication for
@@ -621,6 +955,7 @@ async fn rebuild_pk_membership(dataset: &Dataset, pk_columns: &[String]) -> Resu
     Ok(GenMembership::InMemory {
         index_store: Arc::new(index_store),
         max_visible_row: row_offset.checked_sub(1),
+        bloom: None,
     })
 }
 

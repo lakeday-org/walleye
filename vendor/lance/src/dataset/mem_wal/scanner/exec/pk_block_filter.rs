@@ -48,7 +48,7 @@ use futures::{FutureExt, Stream, StreamExt};
 use tracing::warn;
 
 use super::super::block_list::{GenMembership, on_disk_pk_key};
-use super::pk::resolve_pk_indices;
+use super::pk::{compute_pk_hash, resolve_pk_indices};
 
 /// Filters out rows whose PK is contained in any newer generation's membership.
 #[derive(Debug)]
@@ -193,38 +193,55 @@ async fn filter_batch(batch: RecordBatch, config: Arc<FilterConfig>) -> DFResult
     let pk_indices = resolve_pk_indices(&batch, pk_columns)?;
     let to_df = |e: lance_core::Error| DataFusionError::Execution(e.to_string());
 
-    // One key per row, in the index key space.
-    let keys: Vec<ScalarValue> = (0..batch.num_rows())
-        .map(|row| {
-            let values: Vec<ScalarValue> = pk_indices
-                .iter()
-                .map(|&col| ScalarValue::try_from_array(batch.column(col), row))
-                .collect::<DFResult<_>>()?;
-            on_disk_pk_key(&values).map_err(to_df)
-        })
-        .collect::<DFResult<_>>()?;
+    // Hash every key once, straight from the arrays, so a generation whose
+    // exact bloom rules a key out costs a bit test rather than a BTree page
+    // read; most rows of a table that is mostly appended to are ruled out by
+    // every newer generation. The index key is built only for a row some
+    // generation still has to probe.
+    let hashes: Vec<u64> = (0..batch.num_rows())
+        .map(|row| compute_pk_hash(&batch, &pk_indices, row))
+        .collect();
+    let mut keys: Vec<Option<ScalarValue>> = vec![None; batch.num_rows()];
+    let key = |row: usize| -> DFResult<ScalarValue> {
+        let values: Vec<ScalarValue> = pk_indices
+            .iter()
+            .map(|&col| ScalarValue::try_from_array(batch.column(col), row))
+            .collect::<DFResult<_>>()?;
+        on_disk_pk_key(&values).map_err(to_df)
+    };
 
     // A row is dropped if any newer generation contains its key. Probe each
     // generation once (batched) rather than once per row, narrowing to the
     // still-live rows so an already-blocked row isn't re-probed against older
     // generations.
-    let mut blocked_row = vec![false; keys.len()];
-    let mut live: Vec<usize> = (0..keys.len()).collect();
+    let mut blocked_row = vec![false; batch.num_rows()];
+    let mut live: Vec<usize> = (0..batch.num_rows()).collect();
     for membership in blocked {
         if live.is_empty() {
             break;
         }
-        let live_keys: Vec<ScalarValue> = live.iter().map(|&i| keys[i].clone()).collect();
-        let mask = membership.contains_keys(&live_keys).await.map_err(to_df)?;
-        let mut next_live = Vec::with_capacity(live.len());
-        for (pos, &row) in live.iter().enumerate() {
+        let probe: Vec<usize> = live
+            .iter()
+            .copied()
+            .filter(|&row| membership.may_contain(hashes[row]))
+            .collect();
+        if probe.is_empty() {
+            continue;
+        }
+        let mut probe_keys = Vec::with_capacity(probe.len());
+        for &row in &probe {
+            if keys[row].is_none() {
+                keys[row] = Some(key(row)?);
+            }
+            probe_keys.push(keys[row].clone().expect("built above"));
+        }
+        let mask = membership.contains_keys(&probe_keys).await.map_err(to_df)?;
+        for (pos, &row) in probe.iter().enumerate() {
             if mask[pos] {
                 blocked_row[row] = true;
-            } else {
-                next_live.push(row);
             }
         }
-        live = next_live;
+        live.retain(|&row| !blocked_row[row]);
     }
 
     let keep = BooleanArray::from_iter(blocked_row.into_iter().map(|b| Some(!b)));
@@ -321,6 +338,7 @@ mod tests {
         GenMembership::InMemory {
             index_store: Arc::new(index),
             max_visible_row,
+            bloom: None,
         }
     }
 

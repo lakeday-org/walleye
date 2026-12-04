@@ -5,6 +5,7 @@ use futures::TryStreamExt;
 use lance::deps::datafusion::{
     catalog::{Session, TableProvider},
     common::Result as DfResult,
+    datasource::memory::MemorySourceConfig,
     execution::{
         context::{SQLOptions, SessionContext},
         memory_pool::{FairSpillPool, MemoryConsumer},
@@ -57,10 +58,13 @@ pub trait SnapshotSource: Send + Sync {
 #[async_trait::async_trait]
 pub(crate) trait SnapshotPlanSource: Send + Sync {
     fn schema(&self) -> SchemaRef;
+    /// `projection` names the columns the plan must produce; `None` is all
+    /// of them. Only those are read, so a count reads no more than the keys.
     async fn plan(
         &self,
         filters: &[Expr],
         limit: Option<usize>,
+        projection: Option<&[String]>,
     ) -> DfResult<Arc<dyn ExecutionPlan>>;
     /// Build a LanceDB-style search plan: optional SQL filter, projection,
     /// limit/offset, and optional nearest-neighbor query.
@@ -69,6 +73,8 @@ pub(crate) trait SnapshotPlanSource: Send + Sync {
         request: &crate::SearchRequest,
     ) -> lance::Result<Arc<dyn ExecutionPlan>>;
     async fn count(&self, filter: Option<&str>) -> lance::Result<u64>;
+    /// The number of visible rows when it is known without reading them.
+    async fn known_rows(&self) -> lance::Result<Option<u64>>;
 }
 
 /// Queries can reference only the supplied stream snapshots. DDL, DML, and external
@@ -266,20 +272,48 @@ impl TableProvider for TableSnapshot {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let plan = self.0.plan(filters, limit).await?;
-        let plan = if let Some(indices) = projection {
-            let expressions: Vec<(
-                Arc<dyn lance::deps::datafusion::physical_expr::PhysicalExpr>,
-                String,
-            )> = indices
+        let names = projection.map(|indices| {
+            indices
                 .iter()
-                .map(|&i| {
-                    (
-                        Arc::new(Column::new(self.schema().field(i).name(), i)) as _,
-                        self.schema().field(i).name().clone(),
-                    )
+                .map(|&i| self.schema().field(i).name().clone())
+                .collect::<Vec<_>>()
+        });
+        // A plan that needs no column, no filter and no limit, like a plain
+        // count's, needs only how many rows there are. When that is known it
+        // is one batch of that many rows and no columns, which DataFusion
+        // answers a count from without executing.
+        if filters.is_empty()
+            && limit.is_none()
+            && names.as_ref().is_some_and(Vec::is_empty)
+            && let Some(rows) = self.0.known_rows().await.map_err(|e| {
+                lance::deps::datafusion::common::DataFusionError::External(Box::new(e))
+            })?
+        {
+            let schema = Arc::new(arrow_schema::Schema::empty());
+            let batch = arrow_array::RecordBatch::try_new_with_options(
+                schema.clone(),
+                vec![],
+                &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows as usize)),
+            )?;
+            return Ok(
+                MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?
+                    as Arc<dyn ExecutionPlan>,
+            );
+        }
+        let plan = self.0.plan(filters, limit, names.as_deref()).await?;
+        let plan = if let Some(names) = names {
+            let produced = plan.schema();
+            let expressions = names
+                .into_iter()
+                .map(|name| {
+                    let at = produced.index_of(&name)?;
+                    Ok((
+                        Arc::new(Column::new(&name, at))
+                            as Arc<dyn lance::deps::datafusion::physical_expr::PhysicalExpr>,
+                        name,
+                    ))
                 })
-                .collect();
+                .collect::<DfResult<Vec<_>>>()?;
             Arc::new(ProjectionExec::try_new(expressions, plan)?) as Arc<dyn ExecutionPlan>
         } else {
             plan

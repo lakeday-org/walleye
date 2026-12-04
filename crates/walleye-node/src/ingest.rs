@@ -477,6 +477,7 @@ async fn ensure_system_tables(engine: &Engine) -> Result<(), Error> {
                     schema: None,
                     vector_indexes: Vec::new(),
                     text_indexes: Vec::new(),
+                    compression: None,
                 },
                 true,
             )
@@ -527,6 +528,7 @@ fn definition(rule: &TableRule) -> StreamDefinition {
             })
             .collect(),
         text_indexes: Vec::new(),
+        compression: None,
     }
 }
 

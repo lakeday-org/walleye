@@ -9,6 +9,7 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use lance_core::cache::LanceCache;
+use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
 use lance_index::IndexType;
@@ -75,7 +76,114 @@ pub struct CompactionResult {
     pub merged: Vec<SsTable>,
     pub output: SsTable,
     pub rows: usize,
+    /// How long each stage of the merge took, in the order they ran.
+    pub stages: Vec<(&'static str, std::time::Duration)>,
 }
+
+mod overlap;
+pub use overlap::{
+    OverlapVerification, PK_FILTER_FILE, PK_OVERLAP_FILE, PROBE_CHECK_BUDGET, PkOverlap,
+};
+pub(crate) use overlap::{generation_key, load_pk_overlap};
+
+/// A generation's exact key bloom: built from the rows it holds, sized to
+/// them, and hashed with [`compute_pk_hash`], as the scanner hashes the keys
+/// it checks. Only a bloom written under this name is trusted to say a key is
+/// absent; the memtable's running bloom is sized for a few thousand keys and
+/// hashes only some key types, so it cannot be.
+pub const PK_BLOOM_FILE: &str = "pk_bloom.bin";
+
+/// False-positive rate of [`PK_BLOOM_FILE`]: about thirty bits a key.
+///
+/// A key the bloom admits is looked up in the generation's key index, which
+/// reads and decodes a whole index page. Deciding whether a new generation
+/// shares any key with the older ones probes every key against every older
+/// bloom, so at one in a hundred a flush would read most of every older
+/// index; at one in a hundred thousand it reads a few pages of each.
+const PK_BLOOM_FPP: f64 = 1e-5;
+
+/// Bits a key a bloom needs for [`PK_BLOOM_FPP`]. A split-block bloom sets
+/// eight bits in one 256-bit block per key, so its false-positive rate at
+/// `b` bits a key is about `(1 - e^(-8/b))^8`.
+fn pk_bloom_bits_per_key() -> f64 {
+    -8.0 / (1.0 - PK_BLOOM_FPP.powf(1.0 / 8.0)).ln()
+}
+
+/// Bits a key below which a generation's bloom is too weak to decide cheaply
+/// whether it shares keys with another: blooms written before
+/// [`PK_BLOOM_FPP`] was lowered have at most twenty.
+pub(crate) const PK_BLOOM_STRONG_BITS: f64 = 24.0;
+
+/// Whether `bloom`, holding `rows` keys, meets [`PK_BLOOM_STRONG_BITS`].
+pub(crate) fn pk_bloom_is_strong(bloom: &Sbbf, rows: u64) -> bool {
+    bloom.size_bytes() as f64 * 8.0 >= PK_BLOOM_STRONG_BITS * rows.max(1) as f64
+}
+
+/// An empty exact bloom for `rows` keys, sized to [`PK_BLOOM_FPP`] exactly
+/// rather than rounded up to a power of two, which would cost up to twice
+/// the memory for nothing a caller needs.
+pub(crate) fn empty_pk_bloom(rows: usize) -> Result<Sbbf> {
+    let bits = rows.max(1024) as f64 * pk_bloom_bits_per_key();
+    let blocks = (bits / 256.0).ceil() as usize;
+    Sbbf::new(&vec![0u8; blocks * 32]).map_err(|e| Error::io(format!("bloom filter: {e:?}")))
+}
+
+fn pk_bloom(batches: &[RecordBatch], pk_indices: &[usize], rows: usize) -> Result<Sbbf> {
+    let mut bloom = empty_pk_bloom(rows)?;
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            bloom.insert_hash(compute_pk_hash(batch, pk_indices, row));
+        }
+    }
+    Ok(bloom)
+}
+
+/// [`compute_pk_hash`] of a fixed key. It leads every [`PK_BLOOM_FILE`], so a
+/// reader whose hasher differs from the writer's (the standard library may
+/// change it between releases) treats the bloom as absent instead of
+/// trusting it to rule keys out.
+fn pk_hash_canary() -> u64 {
+    static CANARY: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(arrow_array::Int64Array::from(vec![
+                    0x5741_4c4c_4559_0001_i64,
+                ])) as arrow_array::ArrayRef,
+            ),
+            (
+                "name",
+                Arc::new(arrow_array::StringArray::from(vec!["walleye"])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .expect("fixed canary batch");
+        compute_pk_hash(&batch, &[0, 1], 0)
+    });
+    *CANARY
+}
+
+/// Serialize an exact bloom as [`PK_BLOOM_FILE`]: the hash canary, then the bitset.
+pub(crate) fn encode_pk_bloom(bloom: &Sbbf) -> Vec<u8> {
+    let mut bytes = pk_hash_canary().to_le_bytes().to_vec();
+    bytes.extend_from_slice(&bloom.to_bytes());
+    bytes
+}
+
+/// Read a [`PK_BLOOM_FILE`]. `None` when it was written by an earlier format
+/// or another hasher, either of which could rule out a key that is present.
+pub(crate) fn decode_pk_bloom(bytes: &[u8]) -> Option<Sbbf> {
+    let (canary, bitset) = bytes.split_at_checked(8)?;
+    if u64::from_le_bytes(canary.try_into().ok()?) != pk_hash_canary() {
+        return None;
+    }
+    Sbbf::new(bitset).ok()
+}
+
+/// The most rows one compaction writes. A generation that would need a
+/// larger merge to reach the next tier is left as it is. The bound is on the
+/// merge's key index and bloom filter, which are held in memory while the rows
+/// stream through; at this size they are a few gigabytes.
+pub const MAX_COMPACTION_ROWS: u64 = 128_000_000;
 
 /// Merges SSTable generations without holding the shard writer. Cloned out
 /// of [`super::super::write::ShardWriter::compactor`].
@@ -101,6 +209,24 @@ impl Compactor {
                 &self.pk_columns,
                 &self.index_configs,
                 min_sstables,
+                None,
+            )
+            .await
+    }
+
+    /// Merge one tier of generations: the newest run of `fanout` or more
+    /// generations of about the same size, leaving larger, older ones as they
+    /// are. This is the compaction to run as a table grows; see
+    /// `MemTableFlusher::select_tier`. Returns `None` when no tier is full.
+    pub async fn compact_tier(&self, fanout: usize) -> Result<Option<CompactionResult>> {
+        self.flusher
+            .compact(
+                self.epoch,
+                &self.logical_schema,
+                &self.pk_columns,
+                &self.index_configs,
+                fanout.max(2),
+                Some(fanout.max(2)),
             )
             .await
     }
@@ -110,6 +236,36 @@ impl Compactor {
     /// finished.
     pub async fn delete_generations(&self, sstables: &[SsTable]) -> Result<()> {
         self.flusher.delete_generations(sstables).await
+    }
+
+    /// Delete generation directories the manifest no longer names and nothing
+    /// has written to for `min_age`. See
+    /// [`MemTableFlusher::delete_orphan_generations`].
+    pub async fn delete_orphan_generations(
+        &self,
+        min_age: std::time::Duration,
+    ) -> Result<OrphanSweep> {
+        self.flusher.delete_orphan_generations(min_age).await
+    }
+
+    /// Record, for each generation without one, how many of its keys an
+    /// older generation also holds. See [`MemTableFlusher::verify_overlaps`].
+    pub async fn verify_overlaps(&self) -> Result<OverlapVerification> {
+        self.flusher.verify_overlaps(&self.pk_columns).await
+    }
+
+    /// Record only the generations cheap to probe. See
+    /// [`MemTableFlusher::probe_overlaps`].
+    pub async fn probe_overlaps(&self, max_checks: u64) -> Result<OverlapVerification> {
+        self.flusher
+            .probe_overlaps(&self.pk_columns, max_checks)
+            .await
+    }
+
+    /// Record every generation left without one in an ordered pass. See
+    /// [`MemTableFlusher::order_overlaps`].
+    pub async fn order_overlaps(&self) -> Result<OverlapVerification> {
+        self.flusher.order_overlaps(&self.pk_columns).await
     }
 
     pub async fn sstable_count(&self) -> Result<usize> {
@@ -122,6 +278,20 @@ impl Compactor {
             .unwrap_or(0))
     }
 }
+
+/// What [`Compactor::delete_orphan_generations`] removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OrphanSweep {
+    pub generations: usize,
+    pub bytes: u64,
+}
+
+/// Batches a merge's key thread may fall behind the writer by.
+const KEY_BATCHES_IN_FLIGHT: usize = 64;
+
+/// Generations a merge opens at once while it plans: each open is a few
+/// object-store round trips, and a tier can name hundreds of generations.
+const GENERATION_OPENS_IN_FLIGHT: usize = 16;
 
 pub struct MemTableFlusher {
     object_store: Arc<ObjectStore>,
@@ -137,6 +307,9 @@ pub struct MemTableFlusher {
     /// own opens + writes. Used verbatim only for the base's own URI; generation
     /// URIs go through [`derived_store_params`]. `None` opens by URI alone.
     store_params: Option<ObjectStoreParams>,
+    /// Store params a merge reads its inputs with, when they differ from
+    /// `store_params`.
+    merge_store_params: Option<ObjectStoreParams>,
     /// Session for those opens, sharing the base's store registry. `None` opens
     /// with a fresh session.
     session: Option<Arc<Session>>,
@@ -163,6 +336,7 @@ impl MemTableFlusher {
             wal_backend: None,
             warmer: None,
             store_params: None,
+            merge_store_params: None,
             session: None,
             manifest_cache: None,
         }
@@ -206,6 +380,12 @@ impl MemTableFlusher {
     ) -> Self {
         self.store_params = store_params;
         self.session = session;
+        self
+    }
+
+    /// Read a merge's input generations with these store params.
+    pub fn with_merge_store_params(mut self, params: Option<ObjectStoreParams>) -> Self {
+        self.merge_store_params = params;
         self
     }
 
@@ -330,7 +510,7 @@ impl MemTableFlusher {
             memtable.batch_count()
         );
 
-        let (rows_flushed, deleted) = self.write_data_file(&gen_path, memtable).await?;
+        let (rows_flushed, deleted, pk_bloom) = self.write_data_file(&gen_path, memtable).await?;
 
         // Persist the within-generation deletion vector so the
         // SSTable exposes newest-per-PK on every read path.
@@ -340,8 +520,7 @@ impl MemTableFlusher {
             self.finalize_generation(&dataset, &deleted, None).await?;
         }
 
-        let bloom_path = gen_path.clone().join("bloom_filter.bin");
-        self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
+        self.write_generation_blooms(&gen_path, pk_bloom.as_ref(), memtable.bloom_filter())
             .await?;
 
         // Write the standalone primary-key dedup sidecar. A primary key needs
@@ -390,18 +569,18 @@ impl MemTableFlusher {
         &self,
         path: &Path,
         memtable: &MemTable,
-    ) -> Result<(usize, RoaringBitmap)> {
+    ) -> Result<(usize, RoaringBitmap, Option<Sbbf>)> {
         use arrow_array::RecordBatchIterator;
 
         use crate::dataset::WriteParams;
 
         if memtable.row_count() == 0 {
-            return Ok((0, RoaringBitmap::new()));
+            return Ok((0, RoaringBitmap::new(), None));
         }
 
         let batches = memtable.scan_batches().await?;
         if batches.is_empty() {
-            return Ok((0, RoaringBitmap::new()));
+            return Ok((0, RoaringBitmap::new(), None));
         }
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
 
@@ -412,8 +591,8 @@ impl MemTableFlusher {
             .iter()
             .map(|f| f.name.clone())
             .collect();
-        let deleted = if pk_columns.is_empty() {
-            RoaringBitmap::new()
+        let (deleted, bloom) = if pk_columns.is_empty() {
+            (RoaringBitmap::new(), None)
         } else {
             let schema = batches[0].schema();
             // Match the read-path contract (create_dedup_plan): unsupported PK
@@ -431,7 +610,10 @@ impl MemTableFlusher {
                     })
                 })
                 .collect::<Result<Vec<usize>>>()?;
-            compute_dedup_deletions(&batches, &pk_indices)
+            (
+                compute_dedup_deletions(&batches, &pk_indices),
+                Some(pk_bloom(&batches, &pk_indices, total_rows)?),
+            )
         };
 
         let uri = self.path_to_uri(path);
@@ -455,7 +637,7 @@ impl MemTableFlusher {
         };
         Dataset::write(reader, &uri, Some(write_params)).await?;
 
-        Ok((total_rows, deleted))
+        Ok((total_rows, deleted, bloom))
     }
 
     /// Persist the within-generation deletion vector (and any indexes) onto the
@@ -525,6 +707,33 @@ impl MemTableFlusher {
         Ok(())
     }
 
+    /// Write a generation's key blooms. `exact` is built from the rows the
+    /// generation holds, sized to them and hashed as the scanner hashes
+    /// keys; it is written as both the point-lookup bloom and the
+    /// [`PK_BLOOM_FILE`] that the scan's block filter trusts to skip probes.
+    /// Without a primary key there is only the memtable's own bloom.
+    async fn write_generation_blooms(
+        &self,
+        gen_path: &Path,
+        exact: Option<&Sbbf>,
+        fallback: &Sbbf,
+    ) -> Result<()> {
+        self.write_bloom_filter(
+            &gen_path.clone().join("bloom_filter.bin"),
+            exact.unwrap_or(fallback),
+        )
+        .await?;
+        if let Some(exact) = exact {
+            let path = gen_path.clone().join(PK_BLOOM_FILE);
+            self.object_store
+                .inner
+                .put(&path, Bytes::from(encode_pk_bloom(exact)).into())
+                .await
+                .map_err(|e| Error::io(format!("write {path}: {e}")))?;
+        }
+        Ok(())
+    }
+
     /// Flush the MemTable to storage with indexes.
     ///
     /// See [`MemTableFlusher::flush`] for `covered_wal_entry_position`
@@ -583,7 +792,7 @@ impl MemTableFlusher {
             memtable.batch_count()
         );
 
-        let (total_rows, deleted) = self.write_data_file(&gen_path, memtable).await?;
+        let (total_rows, deleted, pk_bloom) = self.write_data_file(&gen_path, memtable).await?;
 
         // Open the dataset once for all index building. Dataset::write already
         // created a v1 manifest with the fragment data.
@@ -670,8 +879,7 @@ impl MemTableFlusher {
         self.finalize_generation(&dataset, &deleted, Some(all_indexes))
             .await?;
 
-        let bloom_path = gen_path.clone().join("bloom_filter.bin");
-        self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
+        self.write_generation_blooms(&gen_path, pk_bloom.as_ref(), memtable.bloom_filter())
             .await?;
 
         // Warm before commit (zero cold window); no-op without a warmer.
@@ -776,6 +984,15 @@ impl MemTableFlusher {
         gen_path: &Path,
         mem_indexes: Option<&super::super::index::IndexStore>,
     ) -> Result<()> {
+        let Some(registry) = mem_indexes else {
+            return Ok(());
+        };
+        self.write_pk_index(gen_path, registry.pk_training_batches(8192)?)
+            .await
+    }
+
+    /// Write a generation's primary-key B-tree from sorted training batches.
+    async fn write_pk_index(&self, gen_path: &Path, batches: Vec<RecordBatch>) -> Result<()> {
         use datafusion::physical_plan::SendableRecordBatchStream;
         use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
         use lance_index::scalar::btree::train_btree_index;
@@ -783,10 +1000,6 @@ impl MemTableFlusher {
 
         use crate::dataset::mem_wal::util::pk_index_path;
 
-        let Some(registry) = mem_indexes else {
-            return Ok(());
-        };
-        let batches = registry.pk_training_batches(8192)?;
         if batches.is_empty() {
             return Ok(());
         }
@@ -1242,18 +1455,24 @@ impl MemTableFlusher {
         pk_columns: &[String],
         index_configs: &[MemIndexConfig],
         min_sstables: usize,
+        tier_fanout: Option<usize>,
     ) -> Result<Option<CompactionResult>> {
         use crate::dataset::WriteParams;
         use crate::dataset::mem_wal::TOMBSTONE;
         use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
         use crate::index::DatasetIndexExt;
         use crate::index::vector::VectorIndexParams;
-        use arrow_array::{BooleanArray, RecordBatchIterator};
+        use arrow_array::BooleanArray;
         use futures::TryStreamExt;
-        use lance_core::utils::bloomfilter::sbbf::Sbbf;
         use lance_index::vector::{ivf::IvfBuildParams, sq::builder::SQBuildParams};
         use std::collections::HashSet;
 
+        let mut stages: Vec<(&'static str, std::time::Duration)> = Vec::new();
+        let mut stage_started = std::time::Instant::now();
+        let mut stage = |name: &'static str| {
+            stages.push((name, stage_started.elapsed()));
+            stage_started = std::time::Instant::now();
+        };
         self.manifest_store.check_fenced(epoch).await?;
         let Some(manifest) = self.manifest_store.read_latest().await? else {
             return Ok(None);
@@ -1261,9 +1480,32 @@ impl MemTableFlusher {
         if manifest.sstables.is_empty() || manifest.sstables.len() < min_sstables.max(1) {
             return Ok(None);
         }
-        let mut merged = manifest.sstables.clone();
-        merged.sort_by_key(|s| s.generation);
+        let mut all = manifest.sstables.clone();
+        all.sort_by_key(|s| s.generation);
+        let mut merged = match tier_fanout {
+            None => all.clone(),
+            Some(fanout) => match self.select_tier(&all, fanout).await? {
+                Some(run) => run,
+                None => return Ok(None),
+            },
+        };
+        // A merge drops delete markers, because the scan below reads only
+        // live rows. That is right when nothing older than the merged run
+        // exists, and wrong otherwise: an older generation's copy of a deleted
+        // key would come back. A run that leaves older generations behind
+        // and holds a marker is widened to everything below its newest member.
+        if merged.first().map(|s| s.generation) != all.first().map(|s| s.generation)
+            && self.holds_tombstones(&merged).await?
+        {
+            let newest = merged.last().map(|s| s.generation).unwrap_or(0);
+            merged = all
+                .iter()
+                .filter(|s| s.generation <= newest)
+                .cloned()
+                .collect();
+        }
         let generation = merged.last().map(|s| s.generation).unwrap_or(0);
+        let input_rows: u64 = self.generations_rows(&merged).await?.iter().sum();
 
         // Newest-per-key rows across the merged generations only.
         let snapshot = merged.iter().fold(
@@ -1284,19 +1526,16 @@ impl MemTableFlusher {
             pk_columns.to_vec(),
         )
         .project(&columns)?;
-        if let Some(params) = &self.store_params {
+        if let Some(params) = self
+            .merge_store_params
+            .as_ref()
+            .or(self.store_params.as_ref())
+        {
             scanner = scanner.with_store_params(derived_store_params(params));
         }
         if let Some(session) = &self.session {
             scanner = scanner.with_session(session.clone());
         }
-        let batches: Vec<RecordBatch> = scanner
-            .try_into_stream()
-            .await?
-            .try_collect()
-            .await
-            .map_err(|e| Error::io(format!("compaction scan failed: {e}")))?;
-        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
 
         // Storage layout matches a flushed generation: tombstone column,
         // relaxed nullability. Take it from the newest merged generation.
@@ -1308,42 +1547,117 @@ impl MemTableFlusher {
         );
         let storage_schema: Arc<arrow_schema::Schema> =
             Arc::new(self.open_generation(&template_uri).await?.schema().into());
-        let mut out = Vec::with_capacity(batches.len());
-        for batch in &batches {
-            let mut cols = Vec::with_capacity(storage_schema.fields().len());
-            for field in storage_schema.fields() {
-                if field.name() == TOMBSTONE {
-                    cols.push(Arc::new(BooleanArray::from(vec![false; batch.num_rows()]))
-                        as Arc<dyn arrow_array::Array>);
-                } else {
-                    let idx = batch.schema().index_of(field.name()).map_err(|_| {
-                        Error::io(format!(
-                            "compaction output is missing column {}",
-                            field.name()
-                        ))
-                    })?;
-                    cols.push(batch.column(idx).clone());
-                }
+
+        // The rows stream from the scan to the new generation without being
+        // held, so a merge's memory is its key index and bloom filter, not
+        // its rows. Both are built on a thread of their own from each batch
+        // as it passes, in the order the writer stores the rows, which is
+        // what the key index's row offsets refer to. Inserting a key costs
+        // microseconds, so built inline it would hold every batch on its way
+        // to the writer for most of the merge.
+        struct Keys {
+            registry: super::super::index::IndexStore,
+            bloom: Sbbf,
+            rows: usize,
+        }
+        let pk_indices = pk_columns
+            .iter()
+            .map(|c| storage_schema.index_of(c))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let pk_field_ids = {
+            let template = self.open_generation(&template_uri).await?;
+            let lance_schema = template.schema();
+            pk_columns
+                .iter()
+                .map(|c| {
+                    lance_schema
+                        .field(c)
+                        .map(|f| (c.clone(), f.id))
+                        .ok_or_else(|| Error::io(format!("primary key {c} missing")))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let has_pk = !pk_columns.is_empty();
+        let (key_batches, mut key_rx) =
+            tokio::sync::mpsc::channel::<RecordBatch>(KEY_BATCHES_IN_FLIGHT);
+        let keys = {
+            let mut registry = super::super::index::IndexStore::new();
+            if has_pk {
+                registry.enable_pk_index(&pk_field_ids);
             }
-            out.push(RecordBatch::try_new(storage_schema.clone(), cols)?);
-        }
-        if out.is_empty() {
-            out.push(RecordBatch::new_empty(storage_schema.clone()));
-        }
+            let mut bloom = empty_pk_bloom(input_rows as usize)?;
+            let pk_indices = pk_indices.clone();
+            tokio::task::spawn_blocking(move || -> Result<Keys> {
+                let mut rows = 0usize;
+                while let Some(batch) = key_rx.blocking_recv() {
+                    if has_pk {
+                        registry.insert(&batch, rows as u64)?;
+                        for row in 0..batch.num_rows() {
+                            bloom.insert_hash(compute_pk_hash(&batch, &pk_indices, row));
+                        }
+                    }
+                    rows += batch.num_rows();
+                }
+                Ok(Keys {
+                    registry,
+                    bloom,
+                    rows,
+                })
+            })
+        };
+        let conform_schema = storage_schema.clone();
+        let rows_stream = scanner
+            .try_into_stream()
+            .await?
+            .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))
+            .and_then(move |batch| {
+                let schema = conform_schema.clone();
+                let key_batches = key_batches.clone();
+                async move {
+                    let mut cols = Vec::with_capacity(schema.fields().len());
+                    for field in schema.fields() {
+                        if field.name() == TOMBSTONE {
+                            cols.push(Arc::new(BooleanArray::from(vec![false; batch.num_rows()]))
+                                as Arc<dyn arrow_array::Array>);
+                        } else {
+                            let idx = batch.schema().index_of(field.name()).map_err(|_| {
+                                datafusion::error::DataFusionError::Execution(format!(
+                                    "compaction output is missing column {}",
+                                    field.name()
+                                ))
+                            })?;
+                            cols.push(batch.column(idx).clone());
+                        }
+                    }
+                    let out = RecordBatch::try_new(schema, cols)?;
+                    key_batches.send(out.clone()).await.map_err(|_| {
+                        datafusion::error::DataFusionError::Execution(
+                            "compaction key index stopped".into(),
+                        )
+                    })?;
+                    Ok(out)
+                }
+            });
+        let rows_stream: datafusion::physical_plan::SendableRecordBatchStream = Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                storage_schema.clone(),
+                rows_stream,
+            ),
+        );
 
         let random_hash = generate_random_hash();
         let gen_folder_name = format!("{}_gen_{}", random_hash, generation);
         let gen_path = sstable_path(&self.base_path, &self.shard_id, &random_hash, generation);
         info!(
-            "Compacting {} generations of shard {} into {} ({} rows)",
+            "Compacting {} of {} generations of shard {} into {} ({} input rows)",
             merged.len(),
+            all.len(),
             self.shard_id,
             gen_path,
-            rows
+            input_rows
         );
         let uri = self.path_to_uri(&gen_path);
-        let reader =
-            RecordBatchIterator::new(out.clone().into_iter().map(Ok), storage_schema.clone());
+        stage("plan");
         let write_params = WriteParams {
             max_rows_per_file: usize::MAX,
             data_storage_version: Some(self.base_storage_version().await?.to_selector()),
@@ -1351,8 +1665,21 @@ impl MemTableFlusher {
             session: self.session.clone(),
             ..Default::default()
         };
-        Dataset::write(reader, &uri, Some(write_params)).await?;
+        crate::dataset::write::InsertBuilder::new(uri.as_str())
+            .with_params(&write_params)
+            .execute_stream(rows_stream)
+            .await?;
+        stage("scan_and_write");
         let mut dataset = self.open_generation(&uri).await?;
+        // The stream, and with it the last sender, is gone once the write
+        // returns, so the key thread has seen every row.
+        let Keys {
+            mut registry,
+            bloom,
+            rows,
+        } = keys
+            .await
+            .map_err(|e| Error::io(format!("compaction key index: {e}")))??;
 
         if rows > 0 {
             for config in index_configs {
@@ -1390,43 +1717,34 @@ impl MemTableFlusher {
                 }
             }
 
-            if !pk_columns.is_empty() {
-                let lance_schema = dataset.schema();
-                let pk_fields = pk_columns
-                    .iter()
-                    .map(|c| {
-                        lance_schema
-                            .field(c)
-                            .map(|f| (c.clone(), f.id))
-                            .ok_or_else(|| Error::io(format!("primary key {c} missing")))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let mut registry = super::super::index::IndexStore::new();
-                registry.enable_pk_index(&pk_fields);
-                let mut offset = 0u64;
-                for batch in &out {
-                    registry.insert(batch, offset)?;
-                    offset += batch.num_rows() as u64;
-                }
-                self.create_pk_index(&gen_path, Some(&registry)).await?;
-
-                let pk_indices = pk_columns
-                    .iter()
-                    .map(|c| storage_schema.index_of(c))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let mut bloom = Sbbf::with_ndv_fpp((rows as u64).max(8192), 0.00057)
-                    .map_err(|e| Error::io(format!("bloom filter: {e:?}")))?;
-                for batch in &out {
-                    for row in 0..batch.num_rows() {
-                        bloom.insert_hash(compute_pk_hash(batch, &pk_indices, row));
-                    }
-                }
-                self.write_bloom_filter(&gen_path.clone().join("bloom_filter.bin"), &bloom)
+            stage("indexes");
+            if has_pk {
+                // Exporting a merge's keys is seconds of CPU; on an async
+                // worker it would hold the runtime that serves the node.
+                let (batches, kept) = tokio::task::spawn_blocking(move || {
+                    let batches = registry.pk_training_batches(8192);
+                    (batches, registry)
+                })
+                .await
+                .map_err(|e| Error::io(format!("compaction key export: {e}")))?;
+                registry = kept;
+                self.write_pk_index(&gen_path, batches?).await?;
+                stage("pk_index");
+                self.write_generation_blooms(&gen_path, Some(&bloom), &bloom)
                     .await?;
+                stage("blooms");
+                if let Some(overlap) = self.merged_overlap(&merged, rows as u64).await? {
+                    self.write_merged_overlap(&gen_path, &uri, overlap).await?;
+                }
             }
         }
+        // A merge's key index holds one allocation per row, up to
+        // MAX_COMPACTION_ROWS of them, and freeing it takes minutes. Freed
+        // here it would hold an async worker, and the merge, that long.
+        drop(tokio::task::spawn_blocking(move || drop(registry)));
 
         self.warm_generation(&uri).await;
+        stage("warm");
 
         let merged_paths: HashSet<String> = merged.iter().map(|s| s.path.clone()).collect();
         let output = SsTable {
@@ -1452,6 +1770,7 @@ impl MemTableFlusher {
             })
             .await?;
         self.publish_manifest(&new_manifest).await;
+        stage("commit");
         info!(
             "Compacted shard {} into generation {} (manifest version {})",
             self.shard_id, generation, new_manifest.version
@@ -1460,11 +1779,99 @@ impl MemTableFlusher {
             merged,
             output,
             rows,
+            stages,
         }))
     }
 
+    /// Rows in one flushed generation. Generations never change once
+    /// written, and the session caches their manifests, so this is a cached
+    /// read after the first.
+    async fn generation_rows(&self, sstable: &SsTable) -> Result<u64> {
+        let uri = format!(
+            "{}/_mem_wal/{}/{}",
+            self.base_uri.trim_end_matches('/'),
+            self.shard_id,
+            sstable.path
+        );
+        Ok(self.open_generation(&uri).await?.count_rows(None).await? as u64)
+    }
+
+    /// Whether any of `sstables` holds a delete marker.
+    async fn holds_tombstones(&self, sstables: &[SsTable]) -> Result<bool> {
+        use crate::dataset::mem_wal::TOMBSTONE;
+        use futures::{StreamExt, TryStreamExt};
+        let mut held = futures::stream::iter(sstables.to_vec())
+            .map(|sstable: SsTable| async move {
+                let uri = format!(
+                    "{}/_mem_wal/{}/{}",
+                    self.base_uri.trim_end_matches('/'),
+                    self.shard_id,
+                    sstable.path
+                );
+                let dataset = self.open_generation(&uri).await?;
+                if dataset.schema().field(TOMBSTONE).is_none() {
+                    return Ok(false);
+                }
+                Ok::<bool, Error>(
+                    dataset
+                        .count_rows(Some(format!("{TOMBSTONE} = true")))
+                        .await?
+                        > 0,
+                )
+            })
+            .buffer_unordered(GENERATION_OPENS_IN_FLIGHT);
+        while let Some(holds) = held.try_next().await? {
+            if holds {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Row counts of `sstables`, in order, opening several at once.
+    async fn generations_rows(&self, sstables: &[SsTable]) -> Result<Vec<u64>> {
+        use futures::{StreamExt, TryStreamExt};
+        futures::stream::iter(sstables.to_vec())
+            .map(|sstable: SsTable| async move { self.generation_rows(&sstable).await })
+            .buffered(GENERATION_OPENS_IN_FLIGHT)
+            .try_collect()
+            .await
+    }
+
+    /// The generations one compaction should merge, oldest first, or `None`
+    /// when no tier is full.
+    ///
+    /// Generations are sized in tiers that grow by `fanout`: a generation of
+    /// `r` rows sits in tier `floor(log_fanout(r))`. A generation whose tier
+    /// could not merge without exceeding [`MAX_COMPACTION_ROWS`] is finished
+    /// and is never merged again; reads fan out over those, a few per
+    /// billion rows. The finished generations split the rest into stretches,
+    /// and each stretch is tiered on its own, newest stretch first: the
+    /// candidates for tier `t` are the stretch's newest generations, back to
+    /// the first one above tier `t`. A run is therefore always contiguous, so
+    /// the merged generation can take its newest input's number, and a small
+    /// generation (a memtable that rotated on age) is merged along with the
+    /// larger ones around it rather than splitting them. The lowest tier
+    /// with at least `fanout` generations of its own size among its
+    /// candidates is merged.
+    ///
+    /// Merging only a tier, rather than everything, is what keeps compaction
+    /// from rewriting the whole table each time: a row is rewritten once per
+    /// tier it passes through, a handful of times over its life, instead of
+    /// once per compaction.
+    ///
+    /// Runs used to be taken only from the newest end of the whole table.
+    /// A run too large to merge whole gives up its older members, and the
+    /// merge it does make is usually finished, so those older members ended
+    /// up behind a finished generation where no run could reach them: a
+    /// bulk load left 895 generations of 1.5M rows that were never merged.
+    async fn select_tier(&self, all: &[SsTable], fanout: usize) -> Result<Option<Vec<SsTable>>> {
+        let rows = self.generations_rows(all).await?;
+        Ok(select_tier_run(&rows, fanout).map(|run| all[run].to_vec()))
+    }
+
     pub(crate) async fn delete_generations(&self, sstables: &[SsTable]) -> Result<()> {
-        use futures::TryStreamExt;
+        use futures::{StreamExt, TryStreamExt};
         for sstable in sstables {
             let prefix =
                 crate::dataset::mem_wal::util::shard_base_path(&self.base_path, &self.shard_id)
@@ -1476,14 +1883,90 @@ impl MemTableFlusher {
                 .try_collect()
                 .await
                 .map_err(|e| Error::io(format!("list {prefix}: {e}")))?;
-            for object in objects {
-                match self.object_store.inner.delete(&object.location).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                    Err(e) => warn!("could not delete {}: {e}", object.location),
+            let paths = objects
+                .into_iter()
+                .map(|o| Ok(o.location))
+                .collect::<Vec<_>>();
+            let mut deleted = self
+                .object_store
+                .inner
+                .delete_stream(futures::stream::iter(paths).boxed());
+            while let Some(result) = deleted.next().await {
+                match result {
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(e) => warn!("could not delete in {prefix}: {e}"),
                 }
             }
         }
         Ok(())
+    }
+
+    /// Delete generation directories that no manifest names: a merge or a
+    /// flush cancelled before it committed, or a merged generation whose
+    /// deferred delete was lost to a restart. A flush or merge writes its
+    /// directory before committing it, so a directory counts as abandoned
+    /// only once its newest object is `min_age` old, which must be longer
+    /// than any flush or merge spends between its last write and its commit.
+    pub(crate) async fn delete_orphan_generations(
+        &self,
+        min_age: std::time::Duration,
+    ) -> Result<OrphanSweep> {
+        use futures::{StreamExt, TryStreamExt};
+        let Some(manifest) = self.manifest_store.read_latest().await? else {
+            return Ok(OrphanSweep::default());
+        };
+        let live: std::collections::HashSet<&str> =
+            manifest.sstables.iter().map(|s| s.path.as_str()).collect();
+        let shard = crate::dataset::mem_wal::util::shard_base_path(&self.base_path, &self.shard_id);
+        let listing = self
+            .object_store
+            .inner
+            .list_with_delimiter(Some(&shard))
+            .await
+            .map_err(|e| Error::io(format!("list {shard}: {e}")))?;
+        let cutoff = chrono::Utc::now()
+            - chrono::Duration::from_std(min_age).unwrap_or(chrono::Duration::MAX);
+        let mut swept = OrphanSweep::default();
+        for dir in listing.common_prefixes {
+            let Some(name) = dir.filename() else { continue };
+            if !name.contains("_gen_") || live.contains(name) {
+                continue;
+            }
+            let objects: Vec<_> = self
+                .object_store
+                .inner
+                .list(Some(&dir))
+                .try_collect()
+                .await
+                .map_err(|e| Error::io(format!("list {dir}: {e}")))?;
+            if objects.iter().any(|o| o.last_modified > cutoff) {
+                continue;
+            }
+            let bytes: u64 = objects.iter().map(|o| o.size).sum();
+            let paths = objects
+                .into_iter()
+                .map(|o| Ok(o.location))
+                .collect::<Vec<_>>();
+            let mut deleted = self
+                .object_store
+                .inner
+                .delete_stream(futures::stream::iter(paths).boxed());
+            let mut failed = false;
+            while let Some(result) = deleted.next().await {
+                match result {
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(e) => {
+                        warn!("could not delete orphaned generation {dir}: {e}");
+                        failed = true;
+                    }
+                }
+            }
+            if !failed {
+                swept.generations += 1;
+                swept.bytes += bytes;
+            }
+        }
+        Ok(swept)
     }
 
     async fn update_manifest(
@@ -1526,6 +2009,79 @@ impl MemTableFlusher {
     }
 }
 
+/// The indexes of the generations one tiered compaction should merge, given
+/// each generation's rows oldest first. See `MemTableFlusher::select_tier`.
+fn select_tier_run(rows: &[u64], fanout: usize) -> Option<std::ops::Range<usize>> {
+    let fanout = fanout.max(2);
+    let fanout_f = fanout as f64;
+    let tier = |r: u64| -> u32 { ((r.max(1) as f64).ln() / fanout_f.ln()).floor() as u32 };
+    let finished = |r: u64| r.saturating_mul(fanout as u64) > MAX_COMPACTION_ROWS;
+    let mut stretch_end = rows.len();
+    while stretch_end > 0 {
+        let mut stretch_start = stretch_end;
+        while stretch_start > 0 && !finished(rows[stretch_start - 1]) {
+            stretch_start -= 1;
+        }
+        if let Some(run) = select_in_stretch(&rows[stretch_start..stretch_end], fanout, &tier) {
+            return Some(stretch_start + run.start..stretch_start + run.end);
+        }
+        // Skip this stretch and the finished generations below it.
+        stretch_end = stretch_start;
+        while stretch_end > 0 && finished(rows[stretch_end - 1]) {
+            stretch_end -= 1;
+        }
+    }
+    None
+}
+
+/// The run to merge within one stretch of unfinished generations, as
+/// indexes into the stretch.
+fn select_in_stretch(
+    rows: &[u64],
+    fanout: usize,
+    tier: &impl Fn(u64) -> u32,
+) -> Option<std::ops::Range<usize>> {
+    let top = rows.iter().map(|&r| tier(r)).max()?;
+    for t in 0..=top {
+        // Newest generations back to the first one above tier `t`.
+        let mut start = rows.len();
+        while start > 0 && tier(rows[start - 1]) <= t {
+            start -= 1;
+        }
+        let run = start..rows.len();
+        // A tier is full when `fanout` of its own generations are in the
+        // run; smaller ones ride along. Counting the smaller ones too would
+        // rewrite a large generation every time a few flushes landed after
+        // it. Far more stragglers than that, spread over tiers that never
+        // fill, are merged anyway so reads stay narrow.
+        let own = rows[run.clone()].iter().filter(|&&r| tier(r) == t).count();
+        if own < fanout && run.len() < fanout * 4 {
+            continue;
+        }
+        let total: u64 = rows[run.clone()].iter().sum();
+        if total > MAX_COMPACTION_ROWS {
+            // Too large to merge whole: take the newest members that fit,
+            // which keeps the run contiguous. The older members stay in this
+            // stretch, behind the merge, and are merged by a later pass.
+            let mut take = 0;
+            let mut sum = 0u64;
+            for &r in rows[run.clone()].iter().rev() {
+                if sum + r > MAX_COMPACTION_ROWS {
+                    break;
+                }
+                sum += r;
+                take += 1;
+            }
+            if take < 2 {
+                continue;
+            }
+            return Some(rows.len() - take..rows.len());
+        }
+        return Some(run);
+    }
+    None
+}
+
 /// Message driving the background memtable-flush task.
 pub enum TriggerMemTableFlush {
     /// Flush a frozen memtable to Lance storage.
@@ -1561,6 +2117,44 @@ mod tests {
     use lance_index::scalar::inverted::INVERTED_INDEX_VERSION_V2;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[test]
+    fn tier_runs_reach_generations_behind_a_finished_one() {
+        const M: u64 = 1_000_000;
+        // A bulk load's leftovers: small generations behind a finished
+        // merge, then a few new flushes too few to fill a tier.
+        let mut rows = vec![1_500_000; 100];
+        rows.push(125 * M);
+        rows.extend([1_500_000; 3]);
+        let run = select_tier_run(&rows, 8).expect("the older stretch is full");
+        // The newest members of the older stretch that fit in one merge.
+        assert_eq!(run.end, 100);
+        assert_eq!(run.len(), 85);
+        assert!(rows[run].iter().sum::<u64>() <= MAX_COMPACTION_ROWS);
+
+        // Once those are merged, the 15 left behind them still merge.
+        let mut rows = vec![1_500_000; 15];
+        rows.push(127_500_000);
+        rows.push(125 * M);
+        rows.extend([1_500_000; 3]);
+        assert_eq!(select_tier_run(&rows, 8), Some(0..15));
+    }
+
+    #[test]
+    fn tier_runs_prefer_the_newest_stretch_and_skip_short_ones() {
+        let small = 1_500_000;
+        // Newest stretch is full: it merges first.
+        let mut rows = vec![small; 10];
+        rows.push(100_000_000);
+        rows.extend([small; 8]);
+        assert_eq!(select_tier_run(&rows, 8), Some(11..19));
+        // A stretch below the tier's fanout is left alone.
+        let rows = vec![small, small, 100_000_000, small];
+        assert_eq!(select_tier_run(&rows, 8), None);
+        // Only finished generations: nothing to do.
+        assert_eq!(select_tier_run(&[100_000_000, 120_000_000], 8), None);
+        assert_eq!(select_tier_run(&[], 8), None);
+    }
 
     async fn create_local_store() -> (Arc<ObjectStore>, Path, String, TempDir) {
         let temp_dir = tempfile::tempdir().unwrap();

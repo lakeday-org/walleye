@@ -183,6 +183,14 @@ fn error(e: &(dyn std::error::Error + 'static)) -> Response {
     if let Some(response) = crate::cluster::route_error(e) {
         return response;
     }
+    if e.downcast_ref::<engine::TableDropping>().is_some() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("retry-after", "1")],
+            e.to_string(),
+        )
+            .into_response();
+    }
     let status = if e.downcast_ref::<engine::TableNotFound>().is_some() {
         StatusCode::NOT_FOUND
     } else {
@@ -293,8 +301,7 @@ async fn create(
         }
         other => return Err(bad(format!("unknown create mode {other}"))),
     };
-    let mut revision = s.revision.lock().await;
-    *revision = format!("\"{}\"", uuid::Uuid::new_v4());
+    let _write = s.revision.write().await;
     engine
         .define_with(definition, exist_ok)
         .await
@@ -318,8 +325,7 @@ async fn describe(State(s): State<Arc<Service>>, Path(name): Path<String>) -> Re
 
 async fn drop(State(s): State<Arc<Service>>, Path(name): Path<String>) -> Reply {
     let engine = writable_engine(&s)?;
-    let mut revision = s.revision.lock().await;
-    *revision = format!("\"{}\"", uuid::Uuid::new_v4());
+    let _write = s.revision.write().await;
     engine
         .drop_table(&name)
         .await
@@ -341,8 +347,7 @@ async fn insert(
     }
     let _lease = body_lease(engine, &body)?;
     let (_, batches) = read_ipc(&body)?;
-    let mut revision = s.revision.lock().await;
-    *revision = format!("\"{}\"", uuid::Uuid::new_v4());
+    let _write = s.revision.write().await;
     let version = engine
         .append(&name, batches)
         .await
@@ -582,8 +587,7 @@ async fn create_index(
         .unwrap_or_else(|| "IVF_PQ".into())
         .to_uppercase();
     let index_name = body.name.unwrap_or_else(|| format!("{}_idx", body.column));
-    let mut revision = s.revision.lock().await;
-    *revision = format!("\"{}\"", uuid::Uuid::new_v4());
+    let _write = s.revision.write().await;
     match kind.as_str() {
         "FTS" | "INVERTED" => {
             engine
@@ -769,8 +773,7 @@ async fn refresh_view(
         .drain_view(&name, passes.passes.unwrap_or(1))
         .await
         .map_err(|e| write_error(e.as_ref()))?;
-    let mut revision = s.revision.lock().await;
-    *revision = format!("\"{}\"", uuid::Uuid::new_v4());
+    let _write = s.revision.write().await;
     Ok(Json(serde_json::to_value(progress).map_err(|e| bad(e.to_string()))?).into_response())
 }
 

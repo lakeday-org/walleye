@@ -28,7 +28,16 @@ Rows arrive into a memtable and are flushed as a generation. Every append
 checks, and once eight generations exist they are merged in the background —
 keeping the newest row per key and rebuilding the indexes — so query fan-out
 stays bounded. The merge runs detached from the append that noticed it, and at
-most once every ten seconds per table.
+most once every ten seconds per table. Every open table is also checked once
+a minute, so merging carries on after writes stop.
+
+The same minute's check records, for each new generation, how many of its keys
+an older generation also holds. A generation that shares no key with anything
+older cannot hide an older row, so reads skip checking older rows against it,
+and a plain `SELECT count(*)` adds up the records instead of reading rows. A
+bulk load that writes each key once ends up with nearly every generation in
+that state. Until a generation has its record, which takes up to a minute, and
+while a memtable holds rows, a count reads rows as before.
 
 That is the whole schedule. There is no compaction you have to run and no
 maintenance window. You can force a flush now, and you can force a merge now,

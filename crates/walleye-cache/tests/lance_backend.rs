@@ -459,3 +459,48 @@ async fn old_disposable_partitions_do_not_consume_the_new_disk_allocation() {
     assert!(unrelated.exists());
     backend.close().await.expect("close");
 }
+
+/// A cache opened with a larger disk budget than the file it finds grows to
+/// that budget and keeps what it held. Foyer never uses blocks past the
+/// file's length, so without this a raised budget was counted but unused.
+#[tokio::test]
+async fn a_raised_disk_budget_grows_the_cache_and_keeps_its_entries() {
+    let directory = tempdir().expect("cache directory");
+    let file = directory.path().join("cache.bin");
+    let backend = Arc::new(
+        LanceFoyerCacheBackend::new(&directory, 64 * 1024, 8 * 1024 * 1024, "grow")
+            .await
+            .expect("open backend"),
+    );
+    let cache = LanceCache::with_backend(backend.clone());
+    cache
+        .insert_with_key(
+            &SerializableKey(7),
+            Arc::new(SerializableValue { value: 42 }),
+        )
+        .await;
+    backend.flush().await;
+    backend.close().await.expect("close backend");
+    drop(cache);
+    assert_eq!(
+        std::fs::metadata(&file).expect("file").len(),
+        8 * 1024 * 1024
+    );
+
+    let grown = Arc::new(
+        LanceFoyerCacheBackend::new(&directory, 64 * 1024, 32 * 1024 * 1024, "grow")
+            .await
+            .expect("reopen backend"),
+    );
+    assert_eq!(
+        std::fs::metadata(&file).expect("file").len(),
+        32 * 1024 * 1024
+    );
+    assert_eq!(grown.persistent_capacity(), 32 * 1024 * 1024);
+    let recovered = LanceCache::with_backend(grown.clone())
+        .get_with_key(&SerializableKey(7))
+        .await
+        .expect("entry survives the growth");
+    assert_eq!(*recovered, SerializableValue { value: 42 });
+    grown.close().await.expect("close grown backend");
+}

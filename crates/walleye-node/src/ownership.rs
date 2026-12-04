@@ -228,6 +228,20 @@ struct State {
 
 pub struct Ownership {
     store: Arc<dyn ObjectStore>,
+    /// Where renewals go. The engine gives it a client of its own, driven
+    /// only by the lease thread, so a renewal never waits on a connection
+    /// that a saturated query or compaction runtime is meant to be polling.
+    lease_store: Arc<dyn ObjectStore>,
+    /// When the serving runtime last ran [`Self::beat`], in milliseconds
+    /// after `started`. The renewer runs on a thread of its own, so it
+    /// checks this to stop renewing for a process that can no longer serve.
+    pulse: std::sync::atomic::AtomicU64,
+    started: Instant,
+    /// Held for a whole renewal and for retiring. Renewals come from the
+    /// lease thread and from draining on the serving runtime; unordered,
+    /// an older record could land over a newer one, or over the deletion
+    /// that ends the session.
+    lease_writes: tokio::sync::Mutex<()>,
     root: Path,
     node_id: String,
     addr: String,
@@ -319,6 +333,10 @@ impl Ownership {
         config: LeaseConfig,
     ) -> Self {
         Self {
+            pulse: std::sync::atomic::AtomicU64::new(0),
+            lease_writes: tokio::sync::Mutex::new(()),
+            started: Instant::now(),
+            lease_store: store.clone(),
             store,
             root: root.clone().join("_walleye"),
             node_id: node_id.to_owned(),
@@ -358,6 +376,13 @@ impl Ownership {
             .or_default()
             .clone();
         lock.lock_owned().await
+    }
+
+    /// Send renewals through `store` rather than the client shared with
+    /// everything else.
+    pub fn with_lease_store(mut self, store: Arc<dyn ObjectStore>) -> Self {
+        self.lease_store = store;
+        self
     }
 
     pub fn config(&self) -> &LeaseConfig {
@@ -434,6 +459,7 @@ impl Ownership {
     /// Publish or renew this process's lease once. Returns whether the
     /// renewal counted.
     pub async fn renew(&self) -> bool {
+        let _writing = self.lease_writes.lock().await;
         let issued = Instant::now();
         let (node, path, body, abandoned) = {
             let mut state = self.state();
@@ -462,10 +488,11 @@ impl Ownership {
             )
         };
         for old in abandoned {
-            let _ = self.store.delete(&self.lease_path(&old)).await;
+            let _ = self.lease_store.delete(&self.lease_path(&old)).await;
         }
         let written =
-            tokio::time::timeout(self.config.skew(), self.store.put(&path, body.into())).await;
+            tokio::time::timeout(self.config.skew(), self.lease_store.put(&path, body.into()))
+                .await;
         let mut state = self.state();
         match written {
             Ok(Ok(_)) if state.session.node == node && !state.session.retired => {
@@ -499,12 +526,60 @@ impl Ownership {
         }
     }
 
-    /// Renew for as long as the process runs.
-    pub async fn renew_forever(&self) {
+    /// Note that the serving runtime is running tasks.
+    pub fn beat(&self) {
+        let now = self.started.elapsed().as_millis() as u64;
+        self.pulse.store(now, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the serving runtime has run [`Self::beat`] within one lease
+    /// lifetime. A process stalled that long cannot answer for its tables,
+    /// so its lease is let lapse and a peer takes them, as if it had paused.
+    fn serving(&self) -> bool {
+        let beat = self.pulse.load(std::sync::atomic::Ordering::Acquire);
+        let now = self.started.elapsed().as_millis() as u64;
+        now.saturating_sub(beat) < self.config.ttl_ms
+    }
+
+    /// Renew for as long as the process runs and its serving runtime keeps
+    /// beating.
+    ///
+    /// Each round first hands `serving` a task that records a beat. It goes
+    /// on the runtime's shared queue, which any free worker takes, so the
+    /// beat stops only when no worker can run anything, not when one is
+    /// busy. (A timer-driven task on that runtime is woken onto one worker
+    /// that nothing can steal it from, which is why the renewer is not one.)
+    pub async fn renew_forever(self: Arc<Self>, serving: tokio::runtime::Handle) {
+        let mut stalled = false;
         loop {
-            self.renew().await;
+            let beating = self.clone();
+            drop(serving.spawn(async move { beating.beat() }));
+            let issued = Instant::now();
+            let renewed = if self.serving() {
+                stalled = false;
+                self.renew().await
+            } else {
+                if !stalled {
+                    stalled = true;
+                    eprintln!(
+                        "walleye.ownership renew node={} outcome=withheld reason=serving_runtime_stalled",
+                        self.node()
+                    );
+                }
+                false
+            };
+            // A renewal that counted is next due a third of a lifetime after
+            // it went out. One that did not is retried almost at once: the
+            // lifetime is still running down from the last one that counted,
+            // and waiting a full interval after a late write leaves too
+            // little of it for the next write to land in.
+            let wait = if renewed {
+                self.config.renew_every().saturating_sub(issued.elapsed())
+            } else {
+                self.config.renew_every() / 8
+            };
             tokio::select! {
-                _ = tokio::time::sleep(self.config.renew_every()) => {}
+                _ = tokio::time::sleep(wait) => {}
                 _ = self.renew_now.notified() => {}
             }
         }
@@ -1167,6 +1242,7 @@ impl Ownership {
     /// End the session: nothing further is claimed or acknowledged, and the
     /// lease is removed so peers need not wait for it to lapse.
     pub async fn retire(&self) {
+        let _writing = self.lease_writes.lock().await;
         let node = {
             let mut state = self.state();
             state.session.retired = true;

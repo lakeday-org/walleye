@@ -64,6 +64,10 @@ is unenforced in the sense that nothing rejects a duplicate at write time: the
 newest row for a key is the one that survives compaction and the one a query
 sees.
 
+A key column must be an integer, boolean, string or binary type; creating a
+table keyed on anything else, such as a timestamp or a float, is refused. To
+key on a time, store it as text or as epoch microseconds in an integer column.
+
 Pick your own key when the source already has an identity — a provider's event
 id, a document URI — so that re-reading the same window writes nothing the
 second time. Leave it alone otherwise.

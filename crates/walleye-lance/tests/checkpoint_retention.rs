@@ -166,7 +166,7 @@ async fn a_slow_stream_releases_its_wal_prefix_once_the_memtable_ages() {
     let d = tempfile::tempdir().unwrap();
     let (config, backend, schema) = setup(format!("file://{}/table", d.path().display()));
     let config = config.with_memtable_max_age(std::time::Duration::from_millis(400));
-    let mut table = Table::open(
+    let table = Table::open(
         config.clone(),
         LanceStorageOptions::default(),
         LanceDurability::Bitr(backend.clone()),

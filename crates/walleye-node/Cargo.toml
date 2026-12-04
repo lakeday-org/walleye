@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+log = "0.4"
 walleye-typesafe = { path = "../walleye-typesafe" }
 rustls.workspace = true
 tokio-tungstenite.workspace = true
@@ -36,6 +37,11 @@ tokio.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 lance-core = "=11.0.0"
+
+# The system allocator on macOS serializes large allocations and frees on one
+# lock; under ingest every worker queued on it long enough to miss the lease.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.7"
 
 [dev-dependencies]
 walleye-bitr-server = { path = "../walleye-bitr-server" }

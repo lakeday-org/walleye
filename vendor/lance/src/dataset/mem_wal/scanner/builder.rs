@@ -25,12 +25,13 @@ use lance_linalg::distance::DistanceType;
 use uuid::Uuid;
 
 use super::collector::{InMemoryMemTableRef, InMemoryMemTables, LsmDataSourceCollector};
-use super::data_source::{FreshTierWatermark, ShardSnapshot};
+use super::data_source::{FreshTierWatermark, LsmDataSource, ShardSnapshot};
 use super::planner::LsmScanPlanner;
 use super::point_lookup::LsmPointLookupPlanner;
 use super::projection::validate_projection_names;
 use super::sstable_cache::{DatasetCache, SsTableWarmer};
 use crate::dataset::Dataset;
+use crate::dataset::mem_wal::memtable::flush::load_pk_overlap;
 use crate::dataset::mem_wal::util::derived_store_params;
 use crate::session::Session;
 use lance_io::object_store::ObjectStoreParams;
@@ -1044,6 +1045,69 @@ impl LsmScanner {
             .map_err(|e| Error::io(format!("Failed to count rows: {}", e)))?;
 
         Ok(batches.iter().map(|b| b.num_rows() as u64).sum())
+    }
+
+    /// What [`Self::count_rows`] would return, worked out from the flushed
+    /// generations' overlap records without reading a row: each generation
+    /// adds the keys no older generation holds.
+    ///
+    /// `None` when a record cannot answer it: the query filters, limits,
+    /// offsets or searches; the base table has rows; a flushed generation has
+    /// no record yet or holds delete markers; or a memtable holds visible
+    /// rows, whose keys no record covers.
+    pub async fn count_from_records(&self) -> Result<Option<u64>> {
+        if self.filter.is_some()
+            || self.limit.is_some()
+            || self.offset.is_some()
+            || self.nearest.is_some()
+            || self.full_text_query.is_some()
+            || self.pk_columns.is_empty()
+        {
+            return Ok(None);
+        }
+        let mut total = 0u64;
+        for source in self.build_collector().collect()? {
+            match source {
+                LsmDataSource::BaseTable { dataset } => {
+                    if dataset.count_rows(None).await? > 0 {
+                        return Ok(None);
+                    }
+                }
+                LsmDataSource::SsTable { path, .. } => {
+                    let dataset = super::sstable_cache::open_sstable(
+                        &path,
+                        self.session.as_ref(),
+                        self.store_params.as_ref(),
+                        self.sstable_cache.as_ref(),
+                        None,
+                    )
+                    .await?;
+                    let Some(overlap) = load_pk_overlap(&dataset).await? else {
+                        return Ok(None);
+                    };
+                    if overlap.tombstones > 0 {
+                        return Ok(None);
+                    }
+                    total += overlap.rows - overlap.older;
+                }
+                LsmDataSource::ActiveMemTable {
+                    batch_store,
+                    shard_id,
+                    generation,
+                    ..
+                } => {
+                    let visible = self
+                        .in_memory_visible_counts
+                        .get(&(shard_id, generation.as_u64()))
+                        .copied()
+                        .unwrap_or_else(|| batch_store.len());
+                    if visible > 0 {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(total))
     }
 
     /// Test which `pks` have been (re)written in the WAL fresh tier — the active

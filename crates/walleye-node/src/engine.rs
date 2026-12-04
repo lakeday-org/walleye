@@ -19,7 +19,7 @@ use std::{
     },
     time::Instant,
 };
-use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, RwLock};
+use tokio::sync::{Mutex, RwLock, RwLockMappedWriteGuard, RwLockReadGuard, RwLockWriteGuard};
 use walleye_bitr::{HttpReplica, QuorumWriter};
 use walleye_lance::{
     BitrWalBackend, CachedStorage, CompactionResult, JsonSchema, LanceDurability,
@@ -55,6 +55,13 @@ fn jitter(stream: &str) -> u64 {
     hasher.finish()
 }
 const COMPACT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often an open table's generations are checked for missing overlap
+/// records. A check with nothing to record reads one manifest.
+const VERIFY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a memtable goes without an append before it is flushed. Its rows
+/// are durable in the WAL either way; as a generation they get an overlap
+/// record, and a count need not read them.
+const IDLE_FLUSH: std::time::Duration = std::time::Duration::from_secs(120);
 /// How long a claim on a writer is worth having. A writer a peer fences sooner
 /// than this never got a turn: the epoch was taken off it before it had
 /// finished replaying the log behind it, which is what two eager writers do to
@@ -99,6 +106,21 @@ impl std::fmt::Display for TableExists {
     }
 }
 impl std::error::Error for TableExists {}
+
+/// A table whose drop is still deleting its objects. Its name is free again
+/// once the drop finishes, so the caller should retry, not give up.
+#[derive(Debug)]
+pub struct TableDropping(pub String);
+impl std::fmt::Display for TableDropping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "table {} is being dropped; retry once the drop has finished",
+            self.0
+        )
+    }
+}
+impl std::error::Error for TableDropping {}
 
 /// Catalog requests are small, but they are still remote object-store
 /// operations. Emit bounded stage markers so a process killed by its startup
@@ -159,6 +181,7 @@ impl From<StreamRequest> for StreamDefinition {
             schema: None,
             vector_indexes: Vec::new(),
             text_indexes: Vec::new(),
+            compression: None,
         }
     }
 }
@@ -182,7 +205,16 @@ pub struct StreamDefinition {
     /// Full-text indexes maintained on the memtable and every generation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_indexes: Vec<TextIndexSpec>,
+    /// Compression every column but a vector gets in each generation, fixed
+    /// when the table is created. A table defined before compression was the
+    /// default has none and keeps none: its stored schema names no
+    /// compression, and a declared schema that differs from the stored one
+    /// fails every query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
 }
+/// What a table defined from now on is compressed with.
+pub const DEFAULT_COMPRESSION: &str = "zstd";
 /// Columns the node maintains and clients neither write nor see.
 pub fn hidden(column: &str) -> bool {
     column == HIDDEN_PK || column == HIDDEN_SEQ
@@ -285,6 +317,7 @@ impl StreamDefinition {
             schema: Some(serde_json::to_value(json)?),
             vector_indexes,
             text_indexes: Vec::new(),
+            compression: None,
         })
     }
     /// Same table shape: everything except the index configuration.
@@ -327,7 +360,9 @@ impl StreamDefinition {
                 self.primary_key.clone(),
             )?
             .with_vector_indexes(self.vector_indexes.clone())?
-            .with_text_indexes(self.text_indexes.clone())?);
+            .with_text_indexes(self.text_indexes.clone())?
+            .with_memtable_bytes(memtable_bytes())
+            .with_column_compression(self.compression.as_deref()));
         }
         let mut seen = std::collections::HashSet::new();
         let fields = self
@@ -374,8 +409,49 @@ impl StreamDefinition {
             self.primary_key.clone(),
         )?
         .with_vector_indexes(self.vector_indexes.clone())?
-        .with_text_indexes(self.text_indexes.clone())?)
+        .with_text_indexes(self.text_indexes.clone())?
+        .with_memtable_bytes(memtable_bytes())
+        .with_column_compression(self.compression.as_deref()))
     }
+}
+/// Memtable size for tables without an in-memory index, from
+/// `WALLEYE_MEMTABLE_MB`. The default is the size every table used to have,
+/// [`Table::MEMTABLE_BYTES`]; a node that bulk loads large tables raises it so
+/// each flush writes one large generation instead of many small ones. Every
+/// open table holds three times this much of the memory budget (the active
+/// memtable and twice that waiting to flush), so it is a trade between write
+/// throughput and how many such tables stay open at once.
+pub fn memtable_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("WALLEYE_MEMTABLE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(walleye_lance::Table::MEMTABLE_BYTES, |mb| mb * 1024 * 1024)
+            .max(walleye_lance::Table::MEMTABLE_BYTES)
+    })
+}
+/// Partitions a SQL query runs in, from `WALLEYE_QUERY_PARTITIONS` (2).
+/// Each partition is a thread scanning and aggregating its share of the
+/// generations, so a full-table aggregate speeds up about linearly with it.
+pub fn query_partitions() -> usize {
+    std::env::var("WALLEYE_QUERY_PARTITIONS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(2)
+        .max(1)
+}
+/// How long a SQL query may run, from `WALLEYE_QUERY_TIMEOUT_S` (60). An
+/// aggregate over billions of rows reads every generation's column and
+/// needs minutes, not the sixty seconds an interactive query gets.
+pub fn query_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        std::env::var("WALLEYE_QUERY_TIMEOUT_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(60)
+            .max(1),
+    )
 }
 struct Stream {
     definition: StreamDefinition,
@@ -388,7 +464,9 @@ struct Stream {
     /// Bitr quorum writer in cluster mode; the WAL backend is minted per open
     /// so its epoch matches the MemWAL claim.
     bitr: Option<Arc<QuorumWriter>>,
-    table: Mutex<Option<Table>>,
+    /// Shared by appends and reads, which the writer and snapshots handle
+    /// concurrently; held alone by whatever opens, closes or replaces it.
+    table: RwLock<Option<Table>>,
     /// Monotonic write version reported to LanceDB clients.
     version: AtomicU64,
     /// When this stream's table was last used, for closing idle tables and
@@ -397,6 +475,15 @@ struct Stream {
     /// One automatic compaction in flight at a time, spaced by COMPACT_INTERVAL.
     compacting: std::sync::atomic::AtomicBool,
     last_compaction: Mutex<Option<Instant>>,
+    /// One overlap verification in flight at a time, spaced by
+    /// VERIFY_INTERVAL.
+    verifying: std::sync::atomic::AtomicBool,
+    /// One ordered overlap pass in flight at a time, beside the probes.
+    ordering: std::sync::atomic::AtomicBool,
+    last_verify: Mutex<Option<Instant>>,
+    /// When rows were last appended, until the memtable holding them is
+    /// sealed by [`Engine::maintain`].
+    last_append: std::sync::Mutex<Option<Instant>>,
     /// Next arrival number to hand out, once the stream's high-water mark is
     /// known. Unset until the first append after opening.
     seq: Mutex<Option<u64>>,
@@ -424,8 +511,9 @@ impl Stream {
     /// graph at the memtable's row capacity. Not the vectors: those are in the
     /// memtable already.
     fn memory_footprint(&self) -> usize {
-        const MEMTABLE_BYTES: usize = 16 * 1024 * 1024 + 32 * 1024 * 1024;
-        const MEMTABLE_ROWS: usize = 100_000;
+        let limits = self.config.memtable_limits();
+        let memtable_bytes = limits.bytes + limits.unflushed_bytes;
+        const MEMTABLE_ROWS: usize = walleye_lance::Table::MEMTABLE_ROWS;
         /// A graph node's neighbour lists and the store's row lookup, per row
         /// of capacity: 50 MiB measured over 100,000 rows, rounded up to cover
         /// the widest full memtable measured.
@@ -448,7 +536,7 @@ impl Stream {
                 _ => 0,
             })
             .sum();
-        MEMTABLE_BYTES + vectors
+        memtable_bytes + vectors
     }
     /// Drop a writer Lance has fenced, so the next use opens a fresh one that
     /// claims the next epoch and replays the WAL. A fenced writer is a dead
@@ -467,7 +555,26 @@ impl Stream {
     /// writer on every append, and an open is not free. Whoever wants one
     /// writer rather than a rota gets it by routing, not by a process
     /// refusing to open: see `Engine::owner`.
-    async fn discard_fenced_writer(&self, reason: walleye_lance::FenceReason) -> bool {
+    ///
+    /// `epoch` is the writer the caller saw fenced, when it knows. A slot
+    /// that already holds a different writer was reopened by someone else
+    /// meanwhile, and is left alone: discarding it would fence the fresh
+    /// writer in turn, and with appends in flight on both, the stream would
+    /// do nothing but reopen.
+    async fn discard_fenced_writer(
+        &self,
+        reason: walleye_lance::FenceReason,
+        epoch: Option<u64>,
+        cause: &str,
+    ) -> bool {
+        {
+            let slot = self.table.read().await;
+            if let (Some(seen), Some(current)) = (epoch, slot.as_ref())
+                && current.writer_epoch() != seen
+            {
+                return true;
+            }
+        }
         if reason == walleye_lance::FenceReason::PeerClaimedEpoch {
             // A claim taken away inside MIN_HOLD is a peer racing us rather
             // than a handover: it did not last long enough to replay the log
@@ -481,11 +588,19 @@ impl Stream {
                 _ => self.contention.store(0, Ordering::Release),
             }
         }
-        *self.claimed_at.lock().await = None;
-        let taken = self.table.lock().await.take();
+        let taken = {
+            let mut slot = self.table.write().await;
+            if let (Some(seen), Some(current)) = (epoch, slot.as_ref())
+                && current.writer_epoch() != seen
+            {
+                return true;
+            }
+            slot.take()
+        };
         let Some(table) = taken else {
             return false;
         };
+        *self.claimed_at.lock().await = None;
         // A fenced writer cannot flush; never let closing it hold a request.
         let closing = tokio::time::timeout(std::time::Duration::from_secs(10), table.close());
         if closing.await.is_err() {
@@ -499,9 +614,11 @@ impl Stream {
         // pay for itself twice and, once that reservation fails, strand the
         // lease for good: the idle sweeper skips a stream with no table.
         *self.lease.lock().await = None;
+        // The cause says which store call gave out, and whether a retry found
+        // its own write already there (a lost acknowledgement) or ran out.
         eprintln!(
-            "walleye.storage writer_fenced stream={} reason={reason} outcome=discarded",
-            self.definition.name
+            "walleye.storage writer_fenced stream={} reason={reason} outcome=discarded cause={:?}",
+            self.definition.name, cause
         );
         true
     }
@@ -621,9 +738,51 @@ impl Stream {
         Ok(table)
     }
 
-    async fn table(&self) -> Result<MappedMutexGuard<'_, Table>, Error> {
+    /// The open table for an append or a read, opening it first if needed.
+    /// Many may hold it at once; see [`Self::table`] for sole use.
+    async fn shared(&self) -> Result<RwLockReadGuard<'_, Table>, Error> {
+        {
+            let table = self.table.read().await;
+            if table.is_some() {
+                *self.last_used.lock().await = Instant::now();
+                return Ok(RwLockReadGuard::map(table, |table| {
+                    table.as_ref().expect("initialized writer")
+                }));
+            }
+        }
+        Ok(RwLockReadGuard::map(
+            self.opened().await?.downgrade(),
+            |table| table.as_ref().expect("initialized writer"),
+        ))
+    }
+    /// The table if it is open, without opening it or counting as a use.
+    async fn current(&self) -> Option<RwLockReadGuard<'_, Table>> {
+        RwLockReadGuard::try_map(self.table.read().await, Option::as_ref).ok()
+    }
+    fn appended(&self) {
+        *self
+            .last_append
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    }
+    /// Whether background work holds this stream: it is busy, not idle.
+    fn maintaining(&self) -> bool {
+        self.compacting.load(Ordering::Acquire) || self.reading_generations()
+    }
+    /// Whether an overlap pass is reading the generations it started with.
+    fn reading_generations(&self) -> bool {
+        self.verifying.load(Ordering::Acquire) || self.ordering.load(Ordering::Acquire)
+    }
+    /// The open table, held alone, opening it first if needed.
+    async fn table(&self) -> Result<RwLockMappedWriteGuard<'_, Table>, Error> {
+        Ok(RwLockWriteGuard::map(self.opened().await?, |table| {
+            table.as_mut().expect("initialized writer")
+        }))
+    }
+    /// The table slot, held alone and holding an open table.
+    async fn opened(&self) -> Result<RwLockWriteGuard<'_, Option<Table>>, Error> {
         *self.last_used.lock().await = Instant::now();
-        let mut table = self.table.lock().await;
+        let mut table = self.table.write().await;
         if table.is_none() {
             // Fail closed before opening: a writer we cannot afford must not
             // exist. Memtable plus unflushed bound, plus the in-memory vector
@@ -672,9 +831,7 @@ impl Stream {
             *table = Some(opened);
             *self.claimed_at.lock().await = Some(Instant::now());
         }
-        Ok(MutexGuard::map(table, |table| {
-            table.as_mut().expect("initialized writer")
-        }))
+        Ok(table)
     }
 }
 #[async_trait::async_trait]
@@ -686,7 +843,7 @@ impl SnapshotSource for Stream {
     async fn snapshot(&self) -> Result<TableSnapshot, walleye_lance::LanceError> {
         for attempt in 0..Engine::RECLAIM_ATTEMPTS {
             let outcome = async {
-                let table = self.table().await.map_err(|e| {
+                let table = self.shared().await.map_err(|e| {
                     match walleye_lance::writer_fence_reason(&*e) {
                         // Keep the typed fence: a reader must be able to tell
                         // a dead handle from a dead stream too.
@@ -709,7 +866,9 @@ impl SnapshotSource for Stream {
             match error.fence_reason() {
                 Some(reason)
                     if attempt + 1 < Engine::RECLAIM_ATTEMPTS
-                        && self.discard_fenced_writer(reason).await =>
+                        && self
+                            .discard_fenced_writer(reason, None, &error.to_string())
+                            .await =>
                 {
                     self.wait_before_reclaiming().await;
                     continue;
@@ -826,13 +985,23 @@ impl Engine {
         } else {
             None
         };
-        let owners = Arc::new(Ownership::new(
-            catalog.inner.clone(),
-            prefix.clone(),
-            &cluster.node_id,
-            cluster.endpoint.clone(),
-            lease,
-        ));
+        // A client of the lease's own: see `Ownership::with_lease_store`.
+        let (lease_store, _) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            &config.root_uri,
+            &params,
+        )
+        .await?;
+        let owners = Arc::new(
+            Ownership::new(
+                catalog.inner.clone(),
+                prefix.clone(),
+                &cluster.node_id,
+                cluster.endpoint.clone(),
+                lease,
+            )
+            .with_lease_store(lease_store.inner.clone()),
+        );
         let log = Arc::new(LogName::new(config.bitr_url.clone()));
         let engine = Self {
             config,
@@ -877,21 +1046,58 @@ impl Engine {
     /// to forward to that address, and a peer that finds nobody there answers
     /// its caller that the owner is unreachable.
     pub async fn start(&self) -> Result<(), Error> {
-        let mut published = false;
-        for _ in 0..5 {
-            if self.owners.renew().await {
-                published = true;
-                break;
-            }
-        }
+        // The lease runs on a thread and runtime of its own. On the shared
+        // runtime, work that holds a worker without yielding (a merge probing
+        // keys, a scan decoding pages) delayed the renewer past the lease's
+        // lifetime, and the process stood itself down and lost every table
+        // it owned while perfectly healthy.
+        self.owners.beat();
+        let (published, renew) = {
+            let owners = self.owners.clone();
+            let serving = tokio::runtime::Handle::current();
+            let (published_tx, published_rx) = tokio::sync::oneshot::channel();
+            let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("walleye-lease".into())
+                .spawn(move || {
+                    let runtime = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => runtime,
+                        Err(error) => {
+                            eprintln!(
+                                "walleye.ownership lease_runtime outcome=error error={error}"
+                            );
+                            return;
+                        }
+                    };
+                    let task = runtime.spawn(async move {
+                        let mut published = false;
+                        for _ in 0..5 {
+                            if owners.renew().await {
+                                published = true;
+                                break;
+                            }
+                        }
+                        let _ = published_tx.send(published);
+                        if published {
+                            owners.renew_forever(serving).await;
+                        }
+                    });
+                    let _ = handle_tx.send(task.abort_handle());
+                    // Ends when the engine aborts the task at shutdown.
+                    let _ = runtime.block_on(task);
+                })?;
+            let handle = handle_rx
+                .await
+                .map_err(|_| "the lease thread could not start a runtime")?;
+            let published = published_rx.await.unwrap_or(false);
+            (published, handle)
+        };
         if !published {
             return Err("could not publish this process's lease in the bucket".into());
         }
-        let renew = tokio::spawn({
-            let owners = self.owners.clone();
-            async move { owners.renew_forever().await }
-        })
-        .abort_handle();
         let sample = tokio::spawn({
             let owners = self.owners.clone();
             async move { owners.sample_forever().await }
@@ -922,13 +1128,17 @@ impl Engine {
                 config,
                 bitr: self.writer.clone(),
                 storage: self.cache.storage.clone(),
-                table: Mutex::new(None),
+                table: RwLock::new(None),
                 version: AtomicU64::new(1),
                 last_used: Mutex::new(Instant::now()),
                 compacting: std::sync::atomic::AtomicBool::new(false),
                 resources: self.cache.resources.clone(),
                 lease: Mutex::new(None),
                 last_compaction: Mutex::new(None),
+                verifying: std::sync::atomic::AtomicBool::new(false),
+                ordering: std::sync::atomic::AtomicBool::new(false),
+                last_verify: Mutex::new(None),
+                last_append: std::sync::Mutex::new(None),
                 seq: Mutex::new(None),
                 prepared: Mutex::new(None),
                 claimed_at: Mutex::new(None),
@@ -1024,7 +1234,10 @@ impl Engine {
         self.open_failed_mark(name, false);
         let opened_ms = started.elapsed().as_millis();
         let mut seq = stream.seq.lock().await;
-        let from = self.seed_seq(name, &mut seq).await.unwrap_or("unknown");
+        let from = self
+            .seed_seq(name, &stream, &mut seq)
+            .await
+            .unwrap_or("unknown");
         eprintln!(
             "walleye.ownership open table={name} elapsed_ms={} writer_ms={opened_ms} seq={from}",
             started.elapsed().as_millis()
@@ -1471,10 +1684,23 @@ impl Engine {
         definition: StreamDefinition,
         exist_ok: bool,
     ) -> Result<(), Error> {
+        let mut definition = definition;
+        // Fixed now, in the definition, for the table's whole life. A table
+        // that already exists keeps the definition it was created with.
+        definition
+            .compression
+            .get_or_insert_with(|| DEFAULT_COMPRESSION.to_owned());
         definition.table_config(&self.config.root_uri)?;
         let closed = self.closed.read().await;
         if *closed {
             return Err("engine is closed".into());
+        }
+        // A drop deletes the definition and then every data object. A create
+        // that wrote its definition in between would be deleted with the old
+        // data, or survive as a definition no stream was registered for: one
+        // that create calls "already exists" and everything else "not found".
+        if self.dropping.lock().await.contains(&definition.name) {
+            return Err(Box::new(TableDropping(definition.name.clone())));
         }
         let path = self
             .catalog_path
@@ -1557,7 +1783,16 @@ impl Engine {
             }
         }
         let name = definition.name.clone();
-        self.register(definition).await?;
+        if let Err(error) = self.register(definition).await {
+            // A drop that began after the check above refuses the stream; the
+            // definition just written is this call's own, so take it back
+            // rather than leave it for no stream.
+            if self.dropping.lock().await.contains(&name) {
+                let _ = self.catalog.inner.delete(&path).await;
+                return Err(Box::new(TableDropping(name)));
+            }
+            return Err(error);
+        }
         let stream = self.stream(&name).await?;
         drop(stream.table().await?);
         Ok(())
@@ -1625,25 +1860,9 @@ impl Engine {
             .with_batch_size(1024)
             .build(Cursor::new(ndjson))?
             .collect::<Result<Vec<RecordBatch>, _>>()?;
-        let mut next = self
-            .reserve_seq(
-                name,
-                &stream,
-                decoded.iter().map(|b| b.num_rows() as u64).sum(),
-            )
+        let schema = stream.config.schema.clone();
+        self.append_in_order(name, &stream, decoded, &schema)
             .await?;
-        let mut batches = Vec::with_capacity(decoded.len());
-        for batch in decoded {
-            let rows = batch.num_rows() as u64;
-            batches.push(conform_batch(
-                &stream.definition,
-                &stream.config.schema,
-                batch,
-                next,
-            )?);
-            next = next.saturating_add(rows);
-        }
-        self.append_prepared(&stream, batches).await?;
         stream.version.fetch_add(1, Ordering::AcqRel);
         Ok(count)
     }
@@ -1669,25 +1888,86 @@ impl Engine {
         }
         let stream = self.stream(name).await?;
         let full = stream.config.schema.clone();
-        let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
-        let mut next = self.reserve_seq(name, &stream, rows).await?;
-        let mut prepared = Vec::with_capacity(batches.len());
-        for batch in batches {
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            let rows = batch.num_rows() as u64;
-            prepared.push(conform_batch(&stream.definition, &full, batch, next)?);
-            next = next.saturating_add(rows);
-        }
-        if prepared.is_empty() {
+        if !self.append_in_order(name, &stream, batches, &full).await? {
             return Ok(stream.version.load(Ordering::Acquire));
         }
-        self.append_prepared(&stream, prepared).await?;
         self.maybe_compact(&stream).await;
         Ok(stream.version.fetch_add(1, Ordering::AcqRel) + 1)
     }
-    /// Claim `rows` consecutive arrival numbers for a stream.
+    /// Number `batches` with the stream's next arrival numbers and put them
+    /// in the memtable, both under the stream's counter, then wait for the
+    /// WAL with the counter released. Arrival order and the order rows land
+    /// in therefore agree, so the newest row for a key is also the one with
+    /// the highest arrival number, while concurrent appends still reach the
+    /// WAL together instead of one round trip at a time. Returns whether
+    /// there was anything to write.
+    async fn append_in_order(
+        &self,
+        name: &str,
+        stream: &Arc<Stream>,
+        batches: Vec<RecordBatch>,
+        schema: &Arc<Schema>,
+    ) -> Result<bool, Error> {
+        let (prepared, queued) = {
+            let mut seq = stream.seq.lock().await;
+            self.seed_seq(name, stream, &mut seq).await?;
+            let mut next = seq.expect("seeded");
+            let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
+            *seq = Some(next.saturating_add(rows.max(1)));
+            let mut prepared = Vec::with_capacity(batches.len());
+            for batch in batches {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let rows = batch.num_rows() as u64;
+                prepared.push(conform_batch(&stream.definition, schema, batch, next)?);
+                next = next.saturating_add(rows);
+            }
+            if prepared.is_empty() {
+                return Ok(false);
+            }
+            let queued = async {
+                let table = stream.shared().await?;
+                let epoch = table.writer_epoch();
+                let pending = table.enqueue(prepared.clone()).await?;
+                Ok::<_, Error>((epoch, pending))
+            }
+            .await;
+            (prepared, queued)
+        };
+        let durable = match queued {
+            Ok((epoch, pending)) => pending
+                .durable()
+                .await
+                .map(|()| epoch)
+                .map_err(|e| Box::new(e) as Error),
+            Err(error) => Err(error),
+        };
+        match durable {
+            // Acknowledge only as the owner, at the epoch this writer holds,
+            // checked after the rows are durable.
+            Ok(epoch) => {
+                if !self.owners.confirm(&stream.definition.name, epoch) {
+                    close_writer_at(stream, epoch).await;
+                    return Err(Box::new(StaleOwner(stream.definition.name.clone())));
+                }
+                stream.appended();
+                Ok(true)
+            }
+            // A fenced writer persisted none of these rows; reclaim it and
+            // write them again, as any append does.
+            Err(error) if walleye_lance::writer_fence_reason(&*error).is_some() => {
+                self.append_prepared(stream, prepared).await?;
+                stream.appended();
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    /// Make sure `seq` holds the stream's next arrival number. A key claimed
+    /// from a release starts where its last owner stopped, which that owner
+    /// wrote into the release; anything else scans the table for its
+    /// highest, once per process. Returns which it was.
     ///
     /// The first claim after opening has to learn where the stream left off,
     /// because the counter lives in memory and the rows outlive the process.
@@ -1695,44 +1975,21 @@ impl Engine {
     /// clock, so a clock that steps backwards can still not hand out a number
     /// a consumer has already passed. Handing out a number below a cursor
     /// would hide those rows from it for good.
-    async fn reserve_seq(&self, name: &str, stream: &Arc<Stream>, rows: u64) -> Result<u64, Error> {
-        let mut seq = stream.seq.lock().await;
-        self.seed_seq(name, &mut seq).await?;
-        let next = seq.expect("seeded");
-        *seq = Some(next.saturating_add(rows.max(1)));
-        Ok(next)
-    }
-    /// Make sure `seq` holds the stream's next arrival number. A key claimed
-    /// from a release starts where its last owner stopped, which that owner
-    /// wrote into the release; anything else scans the table for its
-    /// highest, once per process. Returns which it was.
-    async fn seed_seq(&self, name: &str, seq: &mut Option<u64>) -> Result<&'static str, Error> {
+    async fn seed_seq(
+        &self,
+        name: &str,
+        stream: &Stream,
+        seq: &mut Option<u64>,
+    ) -> Result<&'static str, Error> {
         if let Some(next) = self.owners.take_handed_seq(name) {
             *seq = Some(seq.unwrap_or(0).max(next).max(now_micros()));
             return Ok("handed");
         }
         if seq.is_none() {
-            *seq = Some(self.highest_seq(name).await?.max(now_micros()));
+            *seq = Some(highest_seq(stream).await?.max(now_micros()));
             return Ok("scanned");
         }
         Ok("known")
-    }
-    /// The largest arrival number the stream already holds, or zero when it
-    /// holds none. Paid once per stream per process.
-    async fn highest_seq(&self, name: &str) -> Result<u64, Error> {
-        let sql = format!("SELECT max({HIDDEN_SEQ}) AS high FROM \"{name}\"");
-        let bytes = match self.query_loaded(&sql, &[]).await {
-            Ok(bytes) => bytes,
-            // A stream with no rows yet, or one whose writer is not open,
-            // simply has no mark to beat.
-            Err(_) => return Ok(0),
-        };
-        let rows: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap_or_default();
-        Ok(rows
-            .first()
-            .and_then(|row| row.get("high"))
-            .and_then(serde_json::Value::as_u64)
-            .map_or(0, |high| high.saturating_add(1)))
     }
     /// Append, reopening once if the writer turns out to be fenced. Lance
     /// fences a writer whose WAL append failed or whose epoch a peer took;
@@ -1749,16 +2006,18 @@ impl Engine {
         // replaying the log. Each attempt waits longer than the last, so a
         // caller sees a slower write rather than a refused one.
         for attempt in 0..Self::RECLAIM_ATTEMPTS {
+            let mut fenced_epoch = None;
             let outcome = async {
-                let mut table = stream.table().await?;
+                let table = stream.shared().await?;
                 let epoch = table.writer_epoch();
+                fenced_epoch = Some(epoch);
                 table.append(batches.clone()).await?;
                 // Acknowledge only as the owner, at the epoch this writer
                 // holds, checked after the rows are durable rather than only
                 // before they were sent.
                 if !self.owners.confirm(&stream.definition.name, epoch) {
                     drop(table);
-                    close_writer(stream).await;
+                    close_writer_at(stream, epoch).await;
                     return Err(Box::new(StaleOwner(stream.definition.name.clone())) as Error);
                 }
                 Ok::<(), Error>(())
@@ -1786,7 +2045,10 @@ impl Engine {
                     owner: None,
                 }));
             }
-            if !stream.discard_fenced_writer(reason).await {
+            if !stream
+                .discard_fenced_writer(reason, fenced_epoch, &error.to_string())
+                .await
+            {
                 return Err(error);
             }
             stream.wait_before_reclaiming().await;
@@ -1807,7 +2069,19 @@ impl Engine {
         let stream = stream.clone();
         let query_timeout = self.cache.storage.query_timeout();
         tokio::spawn(async move {
-            let outcome = compact_stream(&stream, COMPACT_MIN_SSTABLES, query_timeout, false).await;
+            let outcome = compact_stream(
+                &stream,
+                Merge::Tier(COMPACT_MIN_SSTABLES),
+                query_timeout,
+                false,
+            )
+            .await;
+            // A merge that found work keeps its table open, so the next
+            // tick can merge again after writes stop; one that found nothing
+            // lets the table go idle.
+            if matches!(outcome, Ok(Some(_))) {
+                *stream.last_used.lock().await = Instant::now();
+            }
             *stream.last_compaction.lock().await = Some(Instant::now());
             stream.compacting.store(false, Ordering::Release);
             if let Err(error) = outcome {
@@ -1818,6 +2092,56 @@ impl Engine {
             }
         });
     }
+    /// Spawn one background overlap verification per table, recording for
+    /// each generation without one how many of its keys older generations
+    /// hold, so scans and counts can skip the generations that share none.
+    ///
+    /// New generations are probed against the older ones' blooms once a
+    /// minute. Any too costly to probe, such as a large merge of generations
+    /// that had no record yet, are left to an ordered pass over every key
+    /// index, which runs beside the probes so new generations keep getting
+    /// their records while it does.
+    async fn maybe_verify(&self, stream: &Arc<Stream>) {
+        {
+            let last = stream.last_verify.lock().await;
+            if last.is_some_and(|t| t.elapsed() < VERIFY_INTERVAL) {
+                return;
+            }
+        }
+        if stream.verifying.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let stream = stream.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let outcome = verify_stream(&stream, OverlapPass::Probe).await;
+            *stream.last_verify.lock().await = Some(Instant::now());
+            stream.verifying.store(false, Ordering::Release);
+            let backlog = matches!(&outcome, Ok(Some(report)) if report.unverified > 0);
+            log_overlap(&stream, OverlapPass::Probe, outcome, started);
+            if backlog && !stream.ordering.swap(true, Ordering::AcqRel) {
+                let started = Instant::now();
+                let outcome = verify_stream(&stream, OverlapPass::Ordered).await;
+                stream.ordering.store(false, Ordering::Release);
+                log_overlap(&stream, OverlapPass::Ordered, outcome, started);
+            }
+        });
+    }
+    /// Merge and verify every open table's generations, whether or not
+    /// anything is being written to it. Merges are otherwise started only by
+    /// appends, so a load that stops would leave its last generations
+    /// unmerged and unverified. Tables that are closed stay closed.
+    pub async fn maintain(&self) {
+        let streams: Vec<_> = self.streams.lock().await.values().cloned().collect();
+        for stream in streams {
+            if stream.current().await.is_none() {
+                continue;
+            }
+            maybe_flush_idle(&stream).await;
+            self.maybe_compact(&stream).await;
+            self.maybe_verify(&stream).await;
+        }
+    }
     /// Close tables left untouched for `idle`, returning their memory to the
     /// budget so another table can open. A table is reopened on its next use,
     /// so this costs a reopen, never data: the memtable is checkpointed
@@ -1826,8 +2150,12 @@ impl Engine {
         let streams: Vec<_> = self.streams.lock().await.values().cloned().collect();
         let mut closed = 0;
         for stream in streams {
-            // Never wait: a stream in use is by definition not idle.
-            let Ok(mut table) = stream.table.try_lock() else {
+            // Never wait: a stream in use is by definition not idle, and
+            // neither is one a merge or verification is working on.
+            if stream.maintaining() {
+                continue;
+            }
+            let Ok(mut table) = stream.table.try_write() else {
                 continue;
             };
             if table.is_none() {
@@ -1868,7 +2196,13 @@ impl Engine {
     /// Merge flushed generations now. Returns what was merged, if anything.
     pub async fn compact(&self, name: &str) -> Result<Option<CompactionResult>, Error> {
         let stream = self.stream(name).await?;
-        compact_stream(&stream, 2, self.cache.storage.query_timeout(), false).await
+        compact_stream(
+            &stream,
+            Merge::All(2),
+            self.cache.storage.query_timeout(),
+            false,
+        )
+        .await
     }
     /// Flush the memtable into a new generation. Only freezing it holds the
     /// writer; appends go on while the flush runs. An upgrade asks for this
@@ -1888,7 +2222,7 @@ impl Engine {
     }
     pub async fn lsm_stats(&self, name: &str) -> Result<LsmStats, Error> {
         let stream = self.stream(name).await?;
-        Ok(stream.table().await?.lsm_stats().await?)
+        Ok(stream.shared().await?.lsm_stats().await?)
     }
     /// Open every stream this node owns and warm its generations, so the
     /// first request after startup does not pay the writer open, WAL replay,
@@ -1939,7 +2273,7 @@ impl Engine {
                     let stream = self.stream(&name).await?;
                     // Read what to open under the writer, open it without:
                     // a write that arrives meanwhile does not wait for it.
-                    let warmer = stream.table().await?.warmer().await?;
+                    let warmer = stream.shared().await?.warmer().await?;
                     let generations = match warmer {
                         Some(warmer) => warmer.run().await?,
                         None => 0,
@@ -2027,7 +2361,7 @@ impl Engine {
     /// Remove the catalog entry and every object under the table's data prefix.
     pub async fn drop_table(&self, name: &str) -> Result<(), Error> {
         let stream = self.stream(name).await?;
-        if let Some(mut table) = stream.table.lock().await.take() {
+        if let Some(mut table) = stream.table.write().await.take() {
             let _ = table.checkpoint().await;
             let _ = table.close().await;
         }
@@ -2058,12 +2392,18 @@ impl Engine {
         }
         let prefix = self.data_path.clone().join(name);
         let objects: Vec<_> = self.catalog.inner.list(Some(&prefix)).try_collect().await?;
-        for object in objects {
-            match self.catalog.inner.delete(&object.location).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        // One at a time, a table of a few thousand objects took minutes on a
+        // remote store, long enough for a client to give up on the drop.
+        futures::stream::iter(objects)
+            .map(|object| async move {
+                match self.catalog.inner.delete(&object.location).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            })
+            .buffer_unordered(64)
+            .try_collect::<Vec<()>>()
+            .await?;
         Ok(())
     }
     /// Set the vector index for a column: the spec is stored in the catalog and
@@ -2106,7 +2446,7 @@ impl Engine {
                     return Err(error.into());
                 }
             }
-            if let Some(mut table) = stream.table.lock().await.take() {
+            if let Some(mut table) = stream.table.write().await.take() {
                 let _ = table.checkpoint().await;
                 table.close().await?;
             }
@@ -2116,7 +2456,13 @@ impl Engine {
         drop(stream.table().await?);
         // Rewrite every flushed generation with the new index before
         // returning, so no query sees an index built with the old metric.
-        compact_stream(&stream, 1, self.cache.storage.query_timeout(), true).await?;
+        compact_stream(
+            &stream,
+            Merge::All(1),
+            self.cache.storage.query_timeout(),
+            true,
+        )
+        .await?;
         Ok(())
     }
     /// Set the full-text index for a column. As with a vector index the spec
@@ -2149,7 +2495,7 @@ impl Engine {
                     return Err(error.into());
                 }
             }
-            if let Some(mut table) = stream.table.lock().await.take() {
+            if let Some(mut table) = stream.table.write().await.take() {
                 let _ = table.checkpoint().await;
                 table.close().await?;
             }
@@ -2157,7 +2503,13 @@ impl Engine {
             self.register(definition).await?
         };
         drop(stream.table().await?);
-        compact_stream(&stream, 1, self.cache.storage.query_timeout(), true).await?;
+        compact_stream(
+            &stream,
+            Merge::All(1),
+            self.cache.storage.query_timeout(),
+            true,
+        )
+        .await?;
         Ok(())
     }
     pub async fn text_indexes(&self, name: &str) -> Result<Vec<TextIndexSpec>, Error> {
@@ -2322,7 +2674,7 @@ impl Engine {
         let started = Instant::now();
         let stream = self.streams.lock().await.get(name).cloned();
         // The arrival counter before the writer slot, the order every write
-        // takes them in: `reserve_seq` holds the counter while its first
+        // takes them in: `append_in_order` holds the counter while its first
         // seeding reads the table through the writer. Taken the other way
         // round, a first write racing a release waits for the writer while the
         // release waits for the counter, until the writer's client gives up.
@@ -2332,7 +2684,7 @@ impl Engine {
         };
         let guard = match &stream {
             Some(stream) => {
-                let mut guard = stream.table.lock().await;
+                let mut guard = stream.table.write().await;
                 if let Some(mut table) = guard.take() {
                     if let Err(error) = table.checkpoint().await {
                         eprintln!(
@@ -2412,9 +2764,35 @@ impl Drop for Engine {
         }
     }
 }
+/// Close the table's writer if it is still the one at `epoch`. An append
+/// that finds its epoch stale must not close a writer opened since: with
+/// appends in flight on the old writer, each would close the new one and the
+/// stream would reopen forever.
+async fn close_writer_at(stream: &Stream, epoch: u64) {
+    let taken = {
+        let mut slot = stream.table.write().await;
+        if slot
+            .as_ref()
+            .is_none_or(|table| table.writer_epoch() != epoch)
+        {
+            return;
+        }
+        slot.take()
+    };
+    if let Some(table) = taken {
+        let closing = tokio::time::timeout(std::time::Duration::from_secs(10), table.close());
+        if closing.await.is_err() {
+            eprintln!(
+                "walleye.storage writer_close stream={} outcome=timeout",
+                stream.definition.name
+            );
+        }
+    }
+    *stream.lease.lock().await = None;
+}
 /// Close a table's writer without flushing it, and return its memory.
 async fn close_writer(stream: &Stream) {
-    let taken = stream.table.lock().await.take();
+    let taken = stream.table.write().await.take();
     if let Some(table) = taken {
         let closing = tokio::time::timeout(std::time::Duration::from_secs(10), table.close());
         if closing.await.is_err() {
@@ -2432,21 +2810,50 @@ async fn close_writer(stream: &Stream) {
 /// background sweep defers and tries again later; a caller that is rewriting
 /// generations to match a new index must fail instead, because returning
 /// success would leave queries on the old index.
+/// Which flushed generations a compaction merges.
+#[derive(Clone, Copy, Debug)]
+enum Merge {
+    /// Every generation, once at least this many exist. An explicit request,
+    /// or an index rewrite that must reach every flushed row.
+    All(usize),
+    /// The newest full tier of generations of about the same size, with this
+    /// fanout. What a growing table runs in the background, so that a merge
+    /// never rewrites the large generations it already produced.
+    Tier(usize),
+}
+
+/// How long a generation directory no manifest names must go unwritten
+/// before it counts as abandoned. Far longer than a flush or merge spends
+/// between its last write and its commit.
+const ORPHAN_GENERATION_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
 async fn compact_stream(
     stream: &Arc<Stream>,
-    min_sstables: usize,
+    merge: Merge,
     query_timeout: std::time::Duration,
     required: bool,
 ) -> Result<Option<CompactionResult>, Error> {
     let (compactor, stats) = {
-        let table = stream.table().await?;
+        // Background maintenance must not count as a use, or a table it
+        // finds nothing to do on would never close.
+        let table = match stream.current().await {
+            Some(table) => table,
+            None => stream.shared().await?,
+        };
         (table.compactor(), table.lsm_stats().await?)
     };
     let Some(compactor) = compactor else {
         return Ok(None);
     };
-    // Merged rows plus the rebuilt vector index pass through memory once.
+    // A merge streams its rows to the new generation, so what it holds is
+    // the key index and bloom filter over the rows it writes, plus the
+    // vectors a rebuilt vector index reads. A tier never writes more than
+    // MAX_COMPACTION_ROWS; merging everything writes every row.
     let rows: usize = stats.sstables.iter().map(|s| s.rows as usize).sum();
+    let rows = match merge {
+        Merge::All(_) => rows,
+        Merge::Tier(_) => rows.min(walleye_lance::MAX_COMPACTION_ROWS as usize),
+    };
     let row_bytes: usize = stream
         .config
         .schema
@@ -2454,11 +2861,16 @@ async fn compact_stream(
         .iter()
         .map(|f| match f.data_type() {
             DataType::FixedSizeList(_, dim) => *dim as usize * 4 * 2,
-            DataType::Utf8 => 64,
-            _ => 8,
+            DataType::Utf8 | DataType::LargeUtf8
+                if stream.config.primary_keys.contains(f.name()) =>
+            {
+                64
+            }
+            _ if stream.config.primary_keys.contains(f.name()) => 8,
+            _ => 0,
         })
         .sum::<usize>()
-        + 64;
+        + 48;
     let _lease = match stream.resources.reserve_memory(
         &format!("compaction of {}", stream.definition.name),
         rows * row_bytes,
@@ -2476,11 +2888,21 @@ async fn compact_stream(
         }
     };
     let started = Instant::now();
-    let Some(result) = compactor.compact(min_sstables).await? else {
+    let result = match merge {
+        Merge::All(min_sstables) => compactor.compact(min_sstables).await?,
+        Merge::Tier(fanout) => compactor.compact_tier(fanout).await?,
+    };
+    let Some(result) = result else {
         return Ok(None);
     };
+    let stages = result
+        .stages
+        .iter()
+        .map(|(name, took)| format!("{name}_ms={}", took.as_millis()))
+        .collect::<Vec<_>>()
+        .join(" ");
     eprintln!(
-        "walleye.storage compaction stream={} merged={} rows={} elapsed_ms={}",
+        "walleye.storage compaction stream={} merged={} rows={} elapsed_ms={} {stages}",
         stream.definition.name,
         result.merged.len(),
         result.rows,
@@ -2488,16 +2910,196 @@ async fn compact_stream(
     );
     let merged = result.merged.clone();
     let name = stream.definition.name.clone();
+    let held = stream.clone();
     tokio::spawn(async move {
         tokio::time::sleep(query_timeout * 2).await;
+        // An overlap verification reads every generation it started with,
+        // for as long as an hour on a large table, so the generations this
+        // merge replaced stay until it ends.
+        while held.reading_generations() {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
         if let Err(error) = compactor.delete_generations(&merged).await {
             eprintln!(
                 "walleye.storage compaction stream={} stage=delete outcome=error error={}",
                 name, error
             );
         }
+        // A merge or flush cancelled by a restart, and a deferred delete like
+        // the one above that a restart cut short, leave directories nothing
+        // names. They are swept once nothing has written to them for an hour.
+        match compactor
+            .delete_orphan_generations(ORPHAN_GENERATION_AGE)
+            .await
+        {
+            Ok(swept) if swept.generations > 0 => eprintln!(
+                "walleye.storage compaction stream={} stage=sweep generations={} bytes={}",
+                name, swept.generations, swept.bytes
+            ),
+            Ok(_) => {}
+            Err(error) => eprintln!(
+                "walleye.storage compaction stream={} stage=sweep outcome=error error={}",
+                name, error
+            ),
+        }
     });
     Ok(Some(result))
+}
+/// The arrival number after the largest one the stream already holds, or
+/// zero when it holds none. Paid once per stream per process, under the
+/// arrival counter, so every append waits for it: it reads only the rows
+/// in memory and the newest generation, where the largest number is.
+/// A scan of the whole table outlasted the query deadline on six billion
+/// rows, held every append that long, and then left only the clock to seed
+/// from.
+async fn highest_seq(stream: &Stream) -> Result<u64, Error> {
+    let high = stream.shared().await?.newest_max_u64(HIDDEN_SEQ).await?;
+    Ok(high.map_or(0, |high| high.saturating_add(1)))
+}
+/// Flush the memtable of an open table nothing has appended to for
+/// [`IDLE_FLUSH`], without counting as a use of the table.
+async fn maybe_flush_idle(stream: &Arc<Stream>) {
+    {
+        let last = stream
+            .last_append
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !last.is_some_and(|t| t.elapsed() >= IDLE_FLUSH) {
+            return;
+        }
+    }
+    // Freezing holds the writer alone; anything using it now is not idle.
+    let Ok(guard) = stream.table.try_write() else {
+        return;
+    };
+    let Some(table) = guard.as_ref() else {
+        return;
+    };
+    let sealed = table.seal().await;
+    drop(guard);
+    // An append between the check and the seal landed in the memtable just
+    // sealed or in the next one, which its own timestamp covers.
+    {
+        let mut last = stream
+            .last_append
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|t| t.elapsed() >= IDLE_FLUSH) {
+            *last = None;
+        }
+    }
+    let name = stream.definition.name.clone();
+    match sealed {
+        Ok(sealed) => {
+            tokio::spawn(async move {
+                let started = Instant::now();
+                match sealed.flushed().await {
+                    Ok(()) => eprintln!(
+                        "walleye.storage idle_flush stream={name} elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    ),
+                    Err(error) => eprintln!(
+                        "walleye.storage idle_flush stream={name} outcome=error error={error}"
+                    ),
+                }
+            });
+        }
+        Err(error) => {
+            eprintln!("walleye.storage idle_flush stream={name} outcome=error error={error}")
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlapPass {
+    /// Generations cheap to probe against the older ones' blooms.
+    Probe,
+    /// Every generation left, in one pass over every key index.
+    Ordered,
+}
+fn log_overlap(
+    stream: &Stream,
+    pass: OverlapPass,
+    outcome: Result<Option<walleye_lance::OverlapVerification>, Error>,
+    started: Instant,
+) {
+    let pass = match pass {
+        OverlapPass::Probe => "probe",
+        OverlapPass::Ordered => "ordered",
+    };
+    match outcome {
+        // An ordered pass is logged even when it finds nothing to do: it is
+        // rare and long, and its silence is otherwise indistinguishable from
+        // its never having run.
+        Ok(Some(report)) if report != Default::default() || pass == "ordered" => eprintln!(
+            "walleye.storage overlap stream={} pass={pass} probed={} ordered={} filters={} \
+             mismatched={} unverified={} stopped={} elapsed_ms={}",
+            stream.definition.name,
+            report.probed,
+            report.ordered,
+            report.filters,
+            report.mismatched,
+            report.unverified,
+            report.stopped.unwrap_or("-"),
+            started.elapsed().as_millis()
+        ),
+        Ok(None) if pass == "ordered" => eprintln!(
+            "walleye.storage overlap stream={} pass={pass} outcome=skipped elapsed_ms={}",
+            stream.definition.name,
+            started.elapsed().as_millis()
+        ),
+        Ok(_) => {}
+        Err(error) => eprintln!(
+            "walleye.storage overlap stream={} pass={pass} outcome=error error={}",
+            stream.definition.name, error
+        ),
+    }
+}
+/// Record overlaps for an open table's unverified generations. `None` when
+/// the table is closed, has no compactor, or the memory for an ordered pass
+/// is not free now.
+async fn verify_stream(
+    stream: &Arc<Stream>,
+    pass: OverlapPass,
+) -> Result<Option<walleye_lance::OverlapVerification>, Error> {
+    let (compactor, rows) = {
+        let Some(table) = stream.current().await else {
+            return Ok(None);
+        };
+        let rows: u64 = table
+            .lsm_stats()
+            .await?
+            .sstables
+            .iter()
+            .map(|s| s.rows)
+            .sum();
+        (table.compactor(), rows)
+    };
+    let Some(compactor) = compactor else {
+        return Ok(None);
+    };
+    if pass == OverlapPass::Probe {
+        return Ok(Some(
+            compactor
+                .probe_overlaps(walleye_lance::PROBE_CHECK_BUDGET)
+                .await?,
+        ));
+    }
+    // A pass over generations whose blooms are weak builds a strong one for
+    // each, about four bytes a key, held until the pass ends.
+    let _lease = match stream.resources.reserve_memory(
+        &format!("overlap verification of {}", stream.definition.name),
+        rows as usize * 4,
+    ) {
+        Ok(lease) => lease,
+        Err(error) => {
+            eprintln!(
+                "walleye.storage overlap stream={} outcome=deferred error={error}",
+                stream.definition.name
+            );
+            return Ok(None);
+        }
+    };
+    Ok(Some(compactor.order_overlaps().await?))
 }
 /// Reorder and validate a client batch against the table schema, adding the
 /// hidden content-hash key when the table has one.
@@ -2635,6 +3237,92 @@ mod tests {
             {"name":"id", "type":"int64"}, {"name":"value", "type":"int64"}
         ], "primary_key":["id"]}))
         .unwrap()
+    }
+
+    /// A table defined before compression was the default has none in its
+    /// definition or its stored schema, and keeps none; a table defined now
+    /// records the default and is stored with it. Both answer SQL across the
+    /// memtable and a flushed generation, which fails outright when the
+    /// declared schema and the stored one disagree.
+    #[tokio::test]
+    async fn a_stale_append_closes_only_the_writer_it_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), None, "cache").await;
+        e.define(definition("t")).await.unwrap();
+        e.ingest("t", vec![json!({"id":1,"value":1})])
+            .await
+            .unwrap();
+        let stream = e.stream("t").await.unwrap();
+        let epoch = stream.table.read().await.as_ref().unwrap().writer_epoch();
+
+        // An append from an older writer finishing late leaves the current one.
+        close_writer_at(&stream, epoch - 1).await;
+        assert!(stream.table.read().await.is_some(), "newer writer kept");
+        assert!(
+            stream
+                .discard_fenced_writer(
+                    walleye_lance::FenceReason::PeerClaimedEpoch,
+                    Some(epoch - 1),
+                    "stale append"
+                )
+                .await,
+            "a fence seen on an older writer retries with the current one"
+        );
+        assert!(stream.table.read().await.is_some(), "newer writer kept");
+
+        // The writer it did use is closed.
+        close_writer_at(&stream, epoch).await;
+        assert!(stream.table.read().await.is_none());
+        e.ingest("t", vec![json!({"id":2,"value":2})])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn compression_is_fixed_by_the_definition_a_table_was_created_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), None, "cache").await;
+        let legacy = definition("legacy");
+        assert_eq!(
+            legacy.compression, None,
+            "a stored definition without it has none"
+        );
+        e.register(legacy).await.unwrap();
+        e.define(definition("current")).await.unwrap();
+        assert_eq!(
+            e.stream("current")
+                .await
+                .unwrap()
+                .definition
+                .compression
+                .as_deref(),
+            Some(DEFAULT_COMPRESSION)
+        );
+        for name in ["legacy", "current"] {
+            e.ingest(
+                name,
+                vec![json!({"id":1,"value":1}), json!({"id":2,"value":2})],
+            )
+            .await
+            .unwrap();
+            e.flush(name).await.unwrap();
+            e.ingest(
+                name,
+                vec![json!({"id":2,"value":20}), json!({"id":3,"value":3})],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(
+                    &e.query(&format!("SELECT id, value FROM {name} ORDER BY id"))
+                        .await
+                        .unwrap()
+                )
+                .unwrap(),
+                json!([{"id":1,"value":1},{"id":2,"value":20},{"id":3,"value":3}]),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2835,6 +3523,19 @@ mod tests {
             json!([{"before":2,"also_before":2}])
         );
         assert_eq!(captured.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A count reads only the keys, and a filter on a column it does not
+        // return still sees each key's newest row: id 0 moved from 2 to 3.
+        for (sql, n) in [
+            ("SELECT count(*) AS n FROM a WHERE value = 2", 0),
+            ("SELECT count(*) AS n FROM a WHERE value = 3", 1),
+            ("SELECT count(*) AS n FROM a", 1),
+        ] {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&e.query(sql).await.unwrap()).unwrap(),
+                json!([{ "n": n }]),
+                "{sql}"
+            );
+        }
 
         // Concurrent idempotent definitions must share the same writer. Multiple
         // requests per stream and across streams must preserve every unique row.

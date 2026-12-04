@@ -150,8 +150,11 @@ async fn a_paused_owner_is_fenced_and_stands_down() {
     let a_before = session(&a.base).await;
     let a_epoch = held(&a.base).await["p"];
 
-    // Paused well past the verdict and the sampling that acts on it.
-    let pause = Duration::from_millis(lease.ttl_ms + lease.skew_ms + 4 * lease.sample_ms + 1_000);
+    // Paused well past the verdict and the sampling that acts on it. The
+    // lease thread keeps renewing until the stall has lasted one lifetime,
+    // so the lease lapses one lifetime after that.
+    let pause =
+        Duration::from_millis(2 * lease.ttl_ms + lease.skew_ms + 4 * lease.sample_ms + 1_000);
     a.pause(pause);
     let paused = Instant::now();
     // The claim takes the record at the old epoch; opening the writer then

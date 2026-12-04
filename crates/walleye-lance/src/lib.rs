@@ -1,4 +1,8 @@
 //! Standalone Lance tables and a Bitr implementation of Lance's WAL boundary.
+// On Linux, Lance's io_uring reader puts a moka cache inside the scan
+// futures, and proving the query-planning futures Send walks past the
+// default limit.
+#![recursion_limit = "256"]
 mod backend;
 mod cached_storage;
 mod decisions;
@@ -36,13 +40,16 @@ pub fn writer_fence_reason(
         .and_then(lance::Error::fence_reason)
 }
 pub use lance::arrow::json::JsonSchema;
-pub use lance::dataset::mem_wal::{CompactionResult, Compactor};
+pub use lance::dataset::mem_wal::{
+    CompactionResult, Compactor, MAX_COMPACTION_ROWS, OrphanSweep, OverlapVerification,
+    PROBE_CHECK_BUDGET,
+};
 pub use sql::{SnapshotSource, TableSnapshot, query, query_with_gathered, sql_table_names};
 pub use storage_options::LanceStorageOptions;
 pub use table::{
-    LsmStats, Prepared, ScanResult, Sealed, SearchRequest, SsTableStats, Table, TableConfig,
-    TextIndexSpec, TextQuery, VectorIndexSpec, VectorQuery, Warmer, is_claim_race,
-    next_writer_epoch, prepare_bitr_takeover,
+    LsmStats, MemtableLimits, Pending, Prepared, ScanResult, Sealed, SearchRequest, SsTableStats,
+    Table, TableConfig, TextIndexSpec, TextQuery, VectorIndexSpec, VectorQuery, Warmer,
+    is_claim_race, next_writer_epoch, prepare_bitr_takeover,
 };
 pub type Error = WalBackendError;
 pub type Result<T> = std::result::Result<T, WalBackendError>;

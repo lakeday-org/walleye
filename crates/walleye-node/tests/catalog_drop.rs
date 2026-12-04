@@ -181,3 +181,131 @@ async fn a_dropped_table_leaves_the_catalog_and_frees_its_name() {
         "dropped table is gone from the catalog, got {tables:?}"
     );
 }
+
+async fn post(app: &axum::Router, uri: String, body: Body, kind: &str) -> (StatusCode, Vec<u8>) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", kind)
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (status, bytes.to_vec())
+}
+
+async fn count_rows(app: &axum::Router, name: &str) -> u64 {
+    let (status, body) = post(
+        app,
+        format!("/v1/table/{name}/count_rows/"),
+        Body::from("{}"),
+        "application/json",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "count {name}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    serde_json::from_slice::<Value>(&body)
+        .unwrap()
+        .as_u64()
+        .unwrap()
+}
+
+/// A name freed by a drop takes a new table that starts empty: nothing of
+/// the dropped table's rows or registration comes back with it.
+#[tokio::test]
+async fn a_table_recreated_after_a_drop_starts_from_its_own_rows() {
+    let d = tempfile::tempdir().unwrap();
+    let service = Service::open(config(d.path())).await.unwrap();
+    let app = router(service.clone());
+
+    create_table(&app, "t").await;
+    let (status, _) = post(
+        &app,
+        "/v1/table/t/insert/".into(),
+        Body::from(ipc()),
+        "application/vnd.apache.arrow.stream",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "insert");
+    let (status, _) = post(
+        &app,
+        "/v1/table/t/drop/".into(),
+        Body::empty(),
+        "application/json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "drop");
+
+    create_table(&app, "t").await;
+    assert_eq!(count_rows(&app, "t").await, 1, "only the new table's row");
+}
+
+/// A create that races a drop of the same name lands before it (the name is
+/// taken), during it (503, retry) or after it. Either way the catalog and the table agree: a
+/// listed table answers queries, and an unlisted one left nothing behind.
+#[tokio::test]
+async fn a_create_racing_a_drop_never_half_registers_the_table() {
+    let d = tempfile::tempdir().unwrap();
+    let service = Service::open(config(d.path())).await.unwrap();
+    let app = router(service.clone());
+
+    for round in 0..10 {
+        create_table(&app, "t").await;
+        let drop = tokio::spawn({
+            let app = app.clone();
+            async move {
+                post(
+                    &app,
+                    "/v1/table/t/drop/".into(),
+                    Body::empty(),
+                    "application/json",
+                )
+                .await
+            }
+        });
+        let create = post(
+            &app,
+            "/v1/table/t/create/".into(),
+            Body::from(ipc()),
+            "application/vnd.apache.arrow.stream",
+        )
+        .await;
+        let (dropped, _) = drop.await.unwrap();
+        assert_eq!(dropped, StatusCode::OK, "round {round}: drop");
+        assert!(
+            matches!(create.0, StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE)
+                || String::from_utf8_lossy(&create.1).contains("already exists"),
+            "round {round}: create answered {} {}",
+            create.0,
+            String::from_utf8_lossy(&create.1)
+        );
+        let (_, body) = list_tables(&app).await;
+        let listed = body["tables"].as_array().unwrap().iter().any(|t| t == "t");
+        if listed {
+            assert_eq!(
+                count_rows(&app, "t").await,
+                1,
+                "round {round}: listed table is whole"
+            );
+            let (status, _) = post(
+                &app,
+                "/v1/table/t/drop/".into(),
+                Body::empty(),
+                "application/json",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "round {round}: cleanup drop");
+        }
+    }
+}

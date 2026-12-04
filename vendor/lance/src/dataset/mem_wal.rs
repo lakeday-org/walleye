@@ -134,7 +134,10 @@ pub fn schema_with_tombstone(base: &ArrowSchema) -> Arc<ArrowSchema> {
 pub use api::{DatasetMemWalExt, InitializeMemWalBuilder, validate_maintained_indexes};
 pub use index::MemIndexKind;
 pub use manifest::ShardManifestStore;
-pub use memtable::flush::{CompactionResult, Compactor};
+pub use memtable::flush::{
+    CompactionResult, Compactor, MAX_COMPACTION_ROWS, OrphanSweep, OverlapVerification,
+    PK_BLOOM_FILE, PROBE_CHECK_BUDGET, PkOverlap,
+};
 pub use memtable::scanner::MemTableScanner;
 pub use scanner::{LsmDataSource, LsmGeneration, LsmScanner, ShardSnapshot};
 pub use sharding::{

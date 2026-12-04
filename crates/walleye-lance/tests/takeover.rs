@@ -136,7 +136,7 @@ async fn unclean_single_node_tail_is_refused() {
     let config =
         TableConfig::new("events", uri.clone(), schema.clone(), vec!["id".into()]).unwrap();
     let storage = LanceStorageOptions::default();
-    let mut single = Table::open(
+    let single = Table::open(
         config.clone(),
         storage.clone(),
         LanceDurability::ObjectStore,
