@@ -1079,3 +1079,56 @@ async fn overlap_records_count_each_key_once_and_reads_stay_exact() {
         "a plain count reads no generation:\n{text}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn newest_max_reads_memtables_and_the_newest_generation() {
+    let d = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("seq", DataType::UInt64, false),
+    ]));
+    let config = TableConfig::new(
+        "table",
+        format!("file://{}/table", d.path().display()),
+        schema.clone(),
+        vec!["id".into()],
+    )
+    .unwrap();
+    let mut table = Table::open(
+        config,
+        LanceStorageOptions::default(),
+        LanceDurability::ObjectStore,
+    )
+    .await
+    .unwrap();
+    let rows = |range: std::ops::Range<u64>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(
+                    range.clone().map(|i| i as i64),
+                )),
+                Arc::new(arrow_array::UInt64Array::from_iter_values(range)),
+            ],
+        )
+        .unwrap()
+    };
+    assert_eq!(table.newest_max_u64("seq").await.unwrap(), None);
+    table.append(vec![rows(0..100)]).await.unwrap();
+    table.checkpoint().await.unwrap();
+    table.append(vec![rows(100..200)]).await.unwrap();
+    table.checkpoint().await.unwrap();
+    // Unflushed rows are the newest.
+    table.append(vec![rows(200..250)]).await.unwrap();
+    assert_eq!(table.newest_max_u64("seq").await.unwrap(), Some(249));
+    // Flushed, they are the newest generation.
+    table.checkpoint().await.unwrap();
+    assert_eq!(table.lsm_stats().await.unwrap().sstables.len(), 3);
+    assert_eq!(table.newest_max_u64("seq").await.unwrap(), Some(249));
+    // A merge keeps its newest input's number, so it stays the newest.
+    table.compact(2).await.unwrap();
+    assert_eq!(table.lsm_stats().await.unwrap().sstables.len(), 1);
+    assert_eq!(table.newest_max_u64("seq").await.unwrap(), Some(249));
+    // A column the table does not have has no largest value.
+    assert_eq!(table.newest_max_u64("missing").await.unwrap(), None);
+}

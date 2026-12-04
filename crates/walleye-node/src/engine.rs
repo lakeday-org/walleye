@@ -1234,7 +1234,10 @@ impl Engine {
         self.open_failed_mark(name, false);
         let opened_ms = started.elapsed().as_millis();
         let mut seq = stream.seq.lock().await;
-        let from = self.seed_seq(name, &mut seq).await.unwrap_or("unknown");
+        let from = self
+            .seed_seq(name, &stream, &mut seq)
+            .await
+            .unwrap_or("unknown");
         eprintln!(
             "walleye.ownership open table={name} elapsed_ms={} writer_ms={opened_ms} seq={from}",
             started.elapsed().as_millis()
@@ -1907,7 +1910,7 @@ impl Engine {
     ) -> Result<bool, Error> {
         let (prepared, queued) = {
             let mut seq = stream.seq.lock().await;
-            self.seed_seq(name, &mut seq).await?;
+            self.seed_seq(name, stream, &mut seq).await?;
             let mut next = seq.expect("seeded");
             let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
             *seq = Some(next.saturating_add(rows.max(1)));
@@ -1972,33 +1975,21 @@ impl Engine {
     /// clock, so a clock that steps backwards can still not hand out a number
     /// a consumer has already passed. Handing out a number below a cursor
     /// would hide those rows from it for good.
-    async fn seed_seq(&self, name: &str, seq: &mut Option<u64>) -> Result<&'static str, Error> {
+    async fn seed_seq(
+        &self,
+        name: &str,
+        stream: &Stream,
+        seq: &mut Option<u64>,
+    ) -> Result<&'static str, Error> {
         if let Some(next) = self.owners.take_handed_seq(name) {
             *seq = Some(seq.unwrap_or(0).max(next).max(now_micros()));
             return Ok("handed");
         }
         if seq.is_none() {
-            *seq = Some(self.highest_seq(name).await?.max(now_micros()));
+            *seq = Some(highest_seq(stream).await?.max(now_micros()));
             return Ok("scanned");
         }
         Ok("known")
-    }
-    /// The largest arrival number the stream already holds, or zero when it
-    /// holds none. Paid once per stream per process.
-    async fn highest_seq(&self, name: &str) -> Result<u64, Error> {
-        let sql = format!("SELECT max({HIDDEN_SEQ}) AS high FROM \"{name}\"");
-        let bytes = match self.query_loaded(&sql, &[]).await {
-            Ok(bytes) => bytes,
-            // A stream with no rows yet, or one whose writer is not open,
-            // simply has no mark to beat.
-            Err(_) => return Ok(0),
-        };
-        let rows: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap_or_default();
-        Ok(rows
-            .first()
-            .and_then(|row| row.get("high"))
-            .and_then(serde_json::Value::as_u64)
-            .map_or(0, |high| high.saturating_add(1)))
     }
     /// Append, reopening once if the writer turns out to be fenced. Lance
     /// fences a writer whose WAL append failed or whose epoch a peer took;
@@ -2953,6 +2944,17 @@ async fn compact_stream(
         }
     });
     Ok(Some(result))
+}
+/// The arrival number after the largest one the stream already holds, or
+/// zero when it holds none. Paid once per stream per process, under the
+/// arrival counter, so every append waits for it: it reads only the rows
+/// in memory and the newest generation, where the largest number is.
+/// A scan of the whole table outlasted the query deadline on six billion
+/// rows, held every append that long, and then left only the clock to seed
+/// from.
+async fn highest_seq(stream: &Stream) -> Result<u64, Error> {
+    let high = stream.shared().await?.newest_max_u64(HIDDEN_SEQ).await?;
+    Ok(high.map_or(0, |high| high.saturating_add(1)))
 }
 /// Flush the memtable of an open table nothing has appended to for
 /// [`IDLE_FLUSH`], without counting as a use of the table.

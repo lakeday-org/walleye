@@ -981,6 +981,60 @@ impl Table {
         }))
     }
     /// Generations currently in the manifest, with row counts and index names.
+    /// The largest value of a `UInt64` column among the newest rows: those in
+    /// memory and those in the newest flushed generation. `None` when there
+    /// are none, or the table has no such column.
+    ///
+    /// Generations are numbered in arrival order, a merge takes its newest
+    /// input's number, and a merge only takes a contiguous run. So for a
+    /// column that grows with arrival, like an arrival counter, this is the
+    /// table's largest value, found without reading the older generations.
+    pub async fn newest_max_u64(&self, column: &str) -> lance::Result<Option<u64>> {
+        if self.config.schema.field_with_name(column).is_err() {
+            return Ok(None);
+        }
+        let fold = |high: Option<u64>, batch: &RecordBatch| -> lance::Result<Option<u64>> {
+            let Some(values) = batch.column_by_name(column) else {
+                return Ok(high);
+            };
+            let values = values
+                .as_any()
+                .downcast_ref::<arrow_array::UInt64Array>()
+                .ok_or_else(|| lance::Error::io(format!("{column} is not UInt64")))?;
+            Ok(high.max(values.iter().flatten().max()))
+        };
+        let memtables = self.writer.in_memory_memtable_refs().await?;
+        let mut high = None;
+        for memtable in std::iter::once(&memtables.active).chain(memtables.frozen.iter()) {
+            for stored in memtable.batch_store.iter() {
+                high = fold(high, &stored.data)?;
+            }
+        }
+        let newest = self.writer.manifest().await?.and_then(|manifest| {
+            manifest
+                .sstables
+                .iter()
+                .max_by_key(|sstable| sstable.generation)
+                .map(|sstable| sstable.path.clone())
+        });
+        if let Some(path) = newest {
+            let uri = format!(
+                "{}/_mem_wal/{}/{}",
+                self.config.uri.trim_end_matches('/'),
+                self.writer.shard_id(),
+                path
+            );
+            let dataset = self.storage.open_dataset(&uri).await?;
+            let mut scanner = dataset.scan();
+            scanner.project(&[column])?;
+            let mut batches = scanner.try_into_stream().await?;
+            while let Some(batch) = batches.try_next().await? {
+                high = fold(high, &batch)?;
+            }
+        }
+        Ok(high)
+    }
+
     pub async fn lsm_stats(&self) -> lance::Result<LsmStats> {
         let Some(manifest) = self.writer.manifest().await? else {
             return Ok(LsmStats {
