@@ -510,7 +510,7 @@ impl Table {
                         Some(error),
                     ),
                 }
-                (loaded, Arc::new(SsTableCache::new(256)))
+                (loaded, Arc::new(SsTableCache::new(OPEN_GENERATIONS)))
             }
         };
         let mut dataset = match loaded {
@@ -1383,6 +1383,13 @@ pub async fn prepare_bitr_takeover(
 /// probe finds nothing more and pays a HEAD per version for it, which under
 /// several opens at once is most of what reading the epoch costs.
 const MANIFEST_SCAN_BATCH: usize = 2;
+/// How many opened generations a table keeps. A scan opens every generation,
+/// so a table with more live generations than this reopened most of them,
+/// each a listing and a manifest read on the store, for every query: with
+/// 1,000 generations and room for 256, `LIMIT 2` took three minutes. Merges
+/// drop the generations they retire, so this only has to exceed the live
+/// count. An opened generation holds its manifest, not its data.
+const OPEN_GENERATIONS: u64 = 16_384;
 
 /// The epoch the next `Table::open` will claim for this shard: one past the
 /// manifest's current writer epoch, or 1 for a shard that has never been
@@ -1465,7 +1472,7 @@ impl Prepared {
         match storage.open_dataset(&config.uri).await {
             Ok(dataset) => Ok(Some(Self {
                 dataset,
-                sstables: Arc::new(SsTableCache::new(256)),
+                sstables: Arc::new(SsTableCache::new(OPEN_GENERATIONS)),
             })),
             Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
             Err(error) => Err(error),
