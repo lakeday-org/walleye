@@ -1,4 +1,8 @@
 //! Standalone Lance tables and a Bitr implementation of Lance's WAL boundary.
+// On Linux, Lance's io_uring reader puts a moka cache inside the scan
+// futures, and proving the query-planning futures Send walks past the
+// default limit.
+#![recursion_limit = "256"]
 mod backend;
 mod cached_storage;
 mod decisions;
